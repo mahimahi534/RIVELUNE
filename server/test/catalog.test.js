@@ -2,6 +2,11 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
 import { createApp } from '../src/app.js'
+import {
+  getProductBySlug,
+  listCategories,
+  listProducts,
+} from '../src/services/catalog.service.js'
 
 async function withServer(application, callback) {
   const server = createServer(application)
@@ -37,8 +42,8 @@ function createCatalogPool({
         calls.push({ sql, values })
         if (sql.includes('FROM categories c')) return [categories, []]
         if (sql.startsWith('SELECT COUNT(*) AS total')) return [[{ total }], []]
-        if (sql.includes('p.slug = ?')) return [product ? [product] : [], []]
-        if (sql.includes('FROM product_images') && sql.includes('WHERE product_id = ?')) {
+        if (sql.includes('p.slug = $2')) return [product ? [product] : [], []]
+        if (sql.includes('FROM product_images') && sql.includes('WHERE product_id = $1')) {
           return [images, []]
         }
         if (sql.includes('FROM product_variants variant')) return [variants, []]
@@ -130,7 +135,15 @@ test('GET /api/products applies parameterized filters, sort, and pagination', as
     ])
     assert.deepEqual(listingQuery.values.slice(-2), [5, 5])
     assert.match(listingQuery.sql, /COALESCE\(p\.sale_price, p\.price\) ASC/)
-    assert.match(listingQuery.sql, /LIMIT \? OFFSET \?/)
+    assert.match(listingQuery.sql, /LIMIT \$9 OFFSET \$10/)
+    assert.match(listingQuery.sql, /STRPOS\(LOWER\(p\.name\), LOWER\(\$2\)\) > 0/)
+    assert.match(listingQuery.sql, /STRPOS\(LOWER\(p\.sku\), LOWER\(\$3\)\) > 0/)
+    assert.match(countQuery.sql, /p\.company_id = \$1/)
+    assert.match(countQuery.sql, /filter_category\.slug = \$4/)
+    assert.match(countQuery.sql, /COALESCE\(p\.sale_price, p\.price\) >= \$5/)
+    assert.match(countQuery.sql, /COALESCE\(p\.sale_price, p\.price\) <= \$6/)
+    assert.match(countQuery.sql, /size_variant\.size_label = \$7/)
+    assert.match(countQuery.sql, /color_variant\.color_name = \$8/)
   })
 })
 
@@ -317,7 +330,9 @@ test('search input resembling SQL injection remains a bound literal parameter', 
     assert.deepEqual(body.items, [])
   })
 
-  const searchQuery = mock.calls.find(({ sql }) => sql.includes('LOCATE(LOWER(?)'))
+  const searchQuery = mock.calls.find(({ sql }) =>
+    sql.includes('STRPOS(LOWER(p.name)') && sql.includes('LOWER(p.sku)'),
+  )
   assert.ok(searchQuery)
   assert.ok(searchQuery.values.includes(injection))
   assert.equal(searchQuery.sql.includes(injection), false)
@@ -335,4 +350,105 @@ test('catalogue requests return a sanitized unavailable response without a datab
       message: 'The product catalogue is temporarily unavailable.',
     })
   })
+})
+
+test('catalog service rejects unsafe aggregate and count values instead of rounding', async () => {
+    await assert.rejects(
+      listProducts({
+        async execute(sql) {
+          if (sql.startsWith('SELECT COUNT(*) AS total')) {
+            return [[{ total: '9007199254740992' }], []]
+          }
+          return [[], []]
+        },
+      }, { sort: 'newest', page: 1, limit: 12 }, '1'),
+      (error) => error.code === 'NUMERIC_PRECISION_LIMIT',
+    )
+
+    await assert.rejects(
+      listProducts({
+        async execute(sql) {
+          if (sql.startsWith('SELECT COUNT(*) AS total')) return [[{ total: '1' }], []]
+          return [[{
+            id: '7',
+            total_stock: '9007199254740992',
+          }], []]
+        },
+      }, { sort: 'newest', page: 1, limit: 12 }, '1'),
+      (error) => error.code === 'NUMERIC_PRECISION_LIMIT',
+    )
+
+    await assert.rejects(
+      listCategories({
+        async execute() {
+          return [[{ id: '2', product_count: '-1' }], []]
+        },
+      }, '1'),
+      (error) => error.code === 'NUMERIC_PRECISION_LIMIT',
+    )
+})
+
+test('catalog detail validates integer fields and handles PostgreSQL booleans', async () => {
+    const booleanPool = {
+      async execute(sql) {
+        if (sql.includes('p.slug = $2')) {
+          return [[{
+            id: '4',
+            category_id: null,
+            regular_price: '12900.00',
+            sale_price: null,
+            current_price: '12900.00',
+          }], []]
+        }
+        if (sql.includes('FROM product_images')) {
+          return [[{
+            id: '11',
+            image_url: 'https://images.example/primary.jpg',
+            sort_order: '2',
+            color_sort_order: '1',
+            is_primary: true,
+            is_color_primary: false,
+          }], []]
+        }
+        if (sql.includes('FROM product_variants variant')) {
+          return [[{
+            id: '21',
+            stock: '8',
+            low_stock_threshold: '5',
+            size_label: 'S',
+          }], []]
+        }
+        if (sql.includes('FROM product_colors color')) {
+          return [[{
+            id: '31',
+            name: 'Oat',
+            sort_order: '0',
+            stock: '8',
+          }], []]
+        }
+        throw new Error(`Unexpected SQL: ${sql}`)
+      },
+    }
+
+    const product = await getProductBySlug(booleanPool, 'tee', '1')
+    assert.equal(product.images[0].isPrimary, true)
+    assert.equal(product.images[0].isColorPrimary, false)
+    assert.equal(product.images[0].sortOrder, 2)
+    assert.equal(product.variants[0].stock, 8)
+
+    const unsafePool = {
+      async execute(sql) {
+        if (sql.includes('p.slug = $2')) return [[{ id: '4', category_id: null }], []]
+        if (sql.includes('FROM product_images')) return [[], []]
+        if (sql.includes('FROM product_variants variant')) {
+          return [[{ id: '21', stock: '9007199254740992', low_stock_threshold: '5' }], []]
+        }
+        if (sql.includes('FROM product_colors color')) return [[], []]
+        throw new Error(`Unexpected SQL: ${sql}`)
+      },
+    }
+    await assert.rejects(
+      getProductBySlug(unsafePool, 'tee', '1'),
+      (error) => error.code === 'NUMERIC_PRECISION_LIMIT',
+    )
 })

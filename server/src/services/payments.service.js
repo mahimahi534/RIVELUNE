@@ -7,6 +7,38 @@ function requirePool(pool) {
   return pool
 }
 
+function safeDatabaseInteger(value, field) {
+  let integer
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    integer = BigInt(value)
+  } else if (typeof value === 'bigint') {
+    integer = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    integer = BigInt(value)
+  } else {
+    integer = null
+  }
+  if (
+    integer === null ||
+    integer < 0n ||
+    integer > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new ApiError(
+      500,
+      'NUMERIC_PRECISION_LIMIT',
+      `The ${field} value exceeds the supported numeric range.`,
+    )
+  }
+  return Number(integer)
+}
+
+function safeDatabaseBoolean(value) {
+  if (typeof value === 'boolean') return value
+  if (value === 1) return true
+  if (value === 0) return false
+  throw new ApiError(500, 'INVALID_DATABASE_BOOLEAN', 'The database returned an invalid boolean value.')
+}
+
 function mapPayment(row) {
   return {
     id: String(row.id),
@@ -24,7 +56,7 @@ function mapPayment(row) {
       ? {
           id: String(row.receipt_id),
           contentType: row.content_type,
-          sizeBytes: Number(row.size_bytes),
+          sizeBytes: safeDatabaseInteger(row.size_bytes, 'receipt file size'),
           uploadedAt: row.uploaded_at,
         }
       : null,
@@ -32,10 +64,10 @@ function mapPayment(row) {
 }
 
 async function writeAudit(executor, admin, action, entityId, details) {
-  await executor.execute(
+  await executor.query(
     `INSERT INTO admin_audit_logs
        (admin_user_id, company_id, action, entity_type, entity_id, details)
-     VALUES (?, ?, ?, 'payment', ?, ?)`,
+     VALUES ($1, $2, $3, 'payment', $4, $5)`,
     [admin.id, admin.companyId, action, String(entityId), JSON.stringify(details)],
   )
 }
@@ -52,14 +84,14 @@ export function createPaymentsService(pool, receiptStorage) {
       let savedReceipt = null
       try {
         await connection.beginTransaction()
-        const [paymentRows] = await connection.execute(
+        const [paymentRows] = await connection.query(
           `SELECT order_record.id AS order_id, order_record.order_number,
                   payment.id AS payment_id, payment.method, payment.status
            FROM orders order_record
            JOIN payments payment ON payment.order_id = order_record.id
-           WHERE order_record.order_number = ?
-             AND order_record.customer_phone = ?
-             AND order_record.company_id = ?
+           WHERE order_record.order_number = $1
+             AND order_record.customer_phone = $2
+             AND order_record.company_id = $3
            ORDER BY payment.id DESC
            LIMIT 1
            FOR UPDATE`,
@@ -79,10 +111,10 @@ export function createPaymentsService(pool, receiptStorage) {
         if (!['pending', 'failed'].includes(payment.status)) {
           throw new ApiError(409, 'PAYMENT_NOT_PENDING', 'This payment can no longer accept a receipt.')
         }
-        const [receiptRows] = await connection.execute(
+        const [receiptRows] = await connection.query(
           `SELECT id
            FROM payment_receipts
-           WHERE payment_id = ?
+           WHERE payment_id = $1
            ORDER BY id DESC
            LIMIT 1
            FOR UPDATE`,
@@ -97,11 +129,12 @@ export function createPaymentsService(pool, receiptStorage) {
         }
 
         savedReceipt = await receiptStorage.save(file)
-        const [receiptResult] = await connection.execute(
+        const [receiptResult] = await connection.query(
           `INSERT INTO payment_receipts
              (payment_id, storage_provider, storage_key, original_filename,
               content_type, size_bytes, sha256)
-           VALUES (?, 'private_local', ?, ?, ?, ?, ?)`,
+           VALUES ($1, 'private_local', $2, $3, $4, $5, $6)
+           RETURNING id`,
           [
             payment.payment_id,
             savedReceipt.storageKey,
@@ -111,17 +144,17 @@ export function createPaymentsService(pool, receiptStorage) {
             savedReceipt.sha256,
           ],
         )
-        await connection.execute(
+        await connection.query(
           `UPDATE payments
-           SET status = 'pending', transaction_reference = ?,
+           SET status = 'pending', transaction_reference = $1,
                verified_by_admin_id = NULL, verified_at = NULL
-           WHERE id = ?`,
+           WHERE id = $2`,
           [transactionReference, payment.payment_id],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO payment_status_history
              (payment_id, previous_status, new_status, transaction_reference, note)
-           VALUES (?, ?, 'pending', ?, 'Customer submitted a transfer receipt.')`,
+           VALUES ($1, $2, 'pending', $3, 'Customer submitted a transfer receipt.')`,
           [payment.payment_id, payment.status, transactionReference],
         )
         await connection.commit()
@@ -142,7 +175,7 @@ export function createPaymentsService(pool, receiptStorage) {
             })
           }
         }
-        if (error?.code === 'ER_DUP_ENTRY') {
+        if (error?.code === '23505') {
           throw new ApiError(
             409,
             'PAYMENT_REFERENCE_ALREADY_USED',
@@ -158,18 +191,18 @@ export function createPaymentsService(pool, receiptStorage) {
     async listSubmissions({ status, page, limit }, companyId) {
       const database = requirePool(pool)
       const offset = (page - 1) * limit
-      const filter = `payment.status = ?
+      const filter = `payment.status = $1
         AND payment.method IN ('easypaisa', 'jazzcash')
-        AND order_record.company_id = ?
+        AND order_record.company_id = $2
         AND EXISTS (SELECT 1 FROM payment_receipts receipt WHERE receipt.payment_id = payment.id)`
-      const [countRows] = await database.execute(
+      const [countRows] = await database.query(
         `SELECT COUNT(DISTINCT payment.id) AS total
          FROM payments payment
          JOIN orders order_record ON order_record.id = payment.order_id
          WHERE ${filter}`,
         [status, companyId],
       )
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT payment.id, payment.order_id, order_record.order_number,
                 order_record.customer_name, order_record.customer_phone,
                 payment.method, payment.status, payment.amount, order_record.currency,
@@ -187,10 +220,10 @@ export function createPaymentsService(pool, receiptStorage) {
          )
          WHERE ${filter}
          ORDER BY payment.updated_at DESC, payment.id DESC
-         LIMIT ? OFFSET ?`,
+         LIMIT $3 OFFSET $4`,
         [status, companyId, limit, offset],
       )
-      const total = Number(countRows[0]?.total ?? 0)
+      const total = safeDatabaseInteger(countRows[0]?.total ?? 0, 'payment submission count')
       return {
         items: rows.map(mapPayment),
         pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
@@ -199,13 +232,13 @@ export function createPaymentsService(pool, receiptStorage) {
 
     async readReceipt(paymentId, receiptId, companyId) {
       const database = requirePool(pool)
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT storage_key, content_type
          FROM payment_receipts
          JOIN payments payment ON payment.id = payment_receipts.payment_id
          JOIN orders order_record ON order_record.id = payment.order_id
-         WHERE payment_receipts.id = ? AND payment_receipts.payment_id = ?
-           AND order_record.company_id = ?
+         WHERE payment_receipts.id = $1 AND payment_receipts.payment_id = $2
+           AND order_record.company_id = $3
          LIMIT 1`,
         [receiptId, paymentId, companyId],
       )
@@ -224,12 +257,12 @@ export function createPaymentsService(pool, receiptStorage) {
       const connection = await database.getConnection()
       try {
         await connection.beginTransaction()
-        const [rows] = await connection.execute(
+        const [rows] = await connection.query(
           `SELECT payment.id, payment.order_id, payment.method, payment.status
            FROM payments payment
            JOIN orders order_record ON order_record.id = payment.order_id
-           WHERE payment.id = ?
-             AND order_record.company_id = ?
+           WHERE payment.id = $1
+             AND order_record.company_id = $2
            LIMIT 1
            FOR UPDATE`,
           [paymentId, admin.companyId],
@@ -240,25 +273,25 @@ export function createPaymentsService(pool, receiptStorage) {
           throw new ApiError(409, 'PAYMENT_NOT_PENDING', 'Only pending payments can be verified.')
         }
         if (payment.method !== 'cod') {
-          const [receiptRows] = await connection.execute(
-            'SELECT id FROM payment_receipts WHERE payment_id = ? LIMIT 1',
+          const [receiptRows] = await connection.query(
+            'SELECT id FROM payment_receipts WHERE payment_id = $1 LIMIT 1',
             [paymentId],
           )
           if (receiptRows.length === 0) {
             throw new ApiError(409, 'PAYMENT_RECEIPT_REQUIRED', 'A receipt is required before approval.')
           }
         }
-        await connection.execute(
+        await connection.query(
           `UPDATE payments
-           SET status = 'verified', verified_by_admin_id = ?,
-               verified_at = UTC_TIMESTAMP()
-           WHERE id = ?`,
+           SET status = 'verified', verified_by_admin_id = $1,
+               verified_at = CURRENT_TIMESTAMP
+           WHERE id = $2`,
           [admin.id, paymentId],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO payment_status_history
              (payment_id, changed_by_admin_id, previous_status, new_status, note)
-           VALUES (?, ?, 'pending', 'verified', ?)`,
+           VALUES ($1, $2, 'pending', 'verified', $3)`,
           [
             paymentId,
             admin.id,
@@ -287,12 +320,12 @@ export function createPaymentsService(pool, receiptStorage) {
       const connection = await database.getConnection()
       try {
         await connection.beginTransaction()
-        const [rows] = await connection.execute(
+        const [rows] = await connection.query(
           `SELECT payment.id, payment.method, payment.status
            FROM payments payment
            JOIN orders order_record ON order_record.id = payment.order_id
-           WHERE payment.id = ?
-             AND order_record.company_id = ?
+           WHERE payment.id = $1
+             AND order_record.company_id = $2
            LIMIT 1
            FOR UPDATE`,
           [paymentId, admin.companyId],
@@ -305,17 +338,17 @@ export function createPaymentsService(pool, receiptStorage) {
         if (payment.status !== 'pending') {
           throw new ApiError(409, 'PAYMENT_NOT_PENDING', 'Only pending payments can be rejected.')
         }
-        await connection.execute(
+        await connection.query(
           `UPDATE payments
-           SET status = 'failed', verified_by_admin_id = ?,
-               verified_at = UTC_TIMESTAMP()
-           WHERE id = ?`,
+           SET status = 'failed', verified_by_admin_id = $1,
+               verified_at = CURRENT_TIMESTAMP
+           WHERE id = $2`,
           [admin.id, paymentId],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO payment_status_history
              (payment_id, changed_by_admin_id, previous_status, new_status, note)
-           VALUES (?, ?, 'pending', 'failed', ?)`,
+           VALUES ($1, $2, 'pending', 'failed', $3)`,
           [paymentId, admin.id, reason],
         )
         await writeAudit(
@@ -337,26 +370,26 @@ export function createPaymentsService(pool, receiptStorage) {
 
     async getSettings(companyId) {
       const database = requirePool(pool)
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT easypaisa_enabled, easypaisa_account_name,
                 easypaisa_account_number, easypaisa_instructions,
                 jazzcash_enabled, jazzcash_account_name,
                 jazzcash_account_number, jazzcash_instructions,
                 updated_at
          FROM payment_settings
-         WHERE company_id = ?`,
+         WHERE company_id = $1`,
         [companyId],
       )
       const row = rows[0] ?? {}
       return {
         easypaisa: {
-          enabled: Boolean(Number(row.easypaisa_enabled ?? 0)),
+          enabled: safeDatabaseBoolean(row.easypaisa_enabled ?? false),
           accountName: row.easypaisa_account_name ?? '',
           accountNumber: row.easypaisa_account_number ?? '',
           instructions: row.easypaisa_instructions ?? '',
         },
         jazzcash: {
-          enabled: Boolean(Number(row.jazzcash_enabled ?? 0)),
+          enabled: safeDatabaseBoolean(row.jazzcash_enabled ?? false),
           accountName: row.jazzcash_account_name ?? '',
           accountNumber: row.jazzcash_account_number ?? '',
           instructions: row.jazzcash_instructions ?? '',
@@ -371,8 +404,8 @@ export function createPaymentsService(pool, receiptStorage) {
       const connection = await database.getConnection()
       try {
         await connection.beginTransaction()
-        const [settingsRows] = await connection.execute(
-          'SELECT id FROM payment_settings WHERE company_id = ? LIMIT 1 FOR UPDATE',
+        const [settingsRows] = await connection.query(
+          'SELECT id FROM payment_settings WHERE company_id = $1 LIMIT 1 FOR UPDATE',
           [admin.companyId],
         )
         if (!settingsRows[0]) {
@@ -382,24 +415,24 @@ export function createPaymentsService(pool, receiptStorage) {
             'Payment settings could not be saved.',
           )
         }
-        await connection.execute(
+        await connection.query(
           `UPDATE payment_settings
-           SET easypaisa_enabled = ?, easypaisa_account_name = ?,
-               easypaisa_account_number = ?, easypaisa_instructions = ?,
-               jazzcash_enabled = ?, jazzcash_account_name = ?,
-               jazzcash_account_number = ?, jazzcash_instructions = ?,
-               updated_by_admin_id = ?
-           WHERE company_id = ?`,
+           SET easypaisa_enabled = $1, easypaisa_account_name = $2,
+               easypaisa_account_number = $3, easypaisa_instructions = $4,
+               jazzcash_enabled = $5, jazzcash_account_name = $6,
+               jazzcash_account_number = $7, jazzcash_instructions = $8,
+               updated_by_admin_id = $9
+           WHERE company_id = $10`,
           [
             easypaisa.enabled, easypaisa.accountName, easypaisa.accountNumber,
             easypaisa.instructions, jazzcash.enabled, jazzcash.accountName,
             jazzcash.accountNumber, jazzcash.instructions, admin.id, admin.companyId,
           ],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'payment.settings.updated', 'payment_settings', ?, ?)`,
+           VALUES ($1, $2, 'payment.settings.updated', 'payment_settings', $3, $4)`,
           [
             admin.id,
             admin.companyId,

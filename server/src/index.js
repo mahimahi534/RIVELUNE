@@ -18,7 +18,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
       try {
         await closeDatabasePool()
       } catch {
-        console.error('Unable to close the MySQL connection pool safely.')
+        console.error('Unable to close the PostgreSQL connection pool safely.')
         process.exitCode = 1
       }
 

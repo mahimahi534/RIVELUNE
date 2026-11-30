@@ -10,6 +10,44 @@ function requirePool(pool) {
   return pool
 }
 
+function safeDatabaseInteger(value, field, { minimum = 0 } = {}) {
+  let integer
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    integer = value
+  } else if (typeof value === 'bigint') {
+    integer = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    integer = BigInt(value)
+  } else {
+    integer = null
+  }
+  if (
+    integer === null ||
+    integer < BigInt(minimum) ||
+    integer < BigInt(Number.MIN_SAFE_INTEGER) ||
+    integer > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new ApiError(
+      500,
+      'NUMERIC_PRECISION_LIMIT',
+      `The ${field} value exceeds the supported numeric range.`,
+    )
+  }
+  return typeof integer === 'number' ? integer : Number(integer)
+}
+
+function safeBoolean(value) {
+  if (typeof value === 'boolean') return value
+  if (value === 1) return true
+  if (value === 0) return false
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (normalized === '1' || normalized === 'true' || normalized === 't') return true
+    if (normalized === '0' || normalized === 'false' || normalized === 'f') return false
+  }
+  throw new ApiError(500, 'INVALID_DATABASE_BOOLEAN', 'The database returned an invalid boolean value.')
+}
+
 function toCents(value) {
   const [whole, fraction = ''] = String(value).split('.')
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
@@ -34,10 +72,14 @@ function amountWithinDatabaseRange(value) {
 }
 
 function itemLookup(items) {
+  let parameterIndex = 2
   return {
     conditions: items.map((item) => {
       const productColumn = /^[1-9]\d*$/.test(item.productId) ? 'product.id' : 'product.slug'
-      return `(${productColumn} = ? AND variant.sku = ?)`
+      const productIndex = parameterIndex
+      const skuIndex = parameterIndex + 1
+      parameterIndex += 2
+      return `(${productColumn} = $${productIndex} AND variant.sku = $${skuIndex})`
     }).join(' OR '),
     values: items.flatMap((item) => [item.productId, item.variantSku]),
   }
@@ -64,17 +106,19 @@ async function loadCurrentItems(executor, requestedItems, { lock = false, compan
              LIMIT 1) AS image_url
      FROM products product
      JOIN product_variants variant ON variant.product_id = product.id
-     LEFT JOIN product_colors color ON color.id = variant.color_id
+     LEFT JOIN product_colors color
+       ON color.id = variant.color_id
+      AND color.product_id = variant.product_id
      JOIN inventory ON inventory.variant_id = variant.id
      LEFT JOIN categories category
        ON category.id = product.category_id
       AND category.company_id = product.company_id
      WHERE product.status = 'active'
-       AND product.company_id = ?
+       AND product.company_id = $1
        AND (product.category_id IS NULL OR category.is_active = TRUE)
        AND variant.is_active = TRUE
        AND (${lookup.conditions})
-     ORDER BY variant.id ASC${lock ? ' FOR UPDATE' : ''}`,
+     ORDER BY variant.id ASC${lock ? ' FOR UPDATE OF product, variant, inventory' : ''}`,
     [companyId, ...lookup.values],
   )
 
@@ -107,7 +151,7 @@ async function loadCurrentItems(executor, requestedItems, { lock = false, compan
       )
     }
 
-    const available = Number(row.quantity)
+    const available = safeDatabaseInteger(row.quantity, 'inventory quantity')
     if (requested.quantity > available) {
       throw new ApiError(
         409,
@@ -145,10 +189,10 @@ async function loadCoupon(executor, code, subtotalCents, { lock = false, company
     `SELECT id, code, description, discount_type, discount_value,
             maximum_discount, minimum_order_amount, usage_limit
      FROM coupons
-     WHERE company_id = ? AND code = ?
+     WHERE company_id = $1 AND code = $2
        AND is_active = TRUE
-       AND (starts_at IS NULL OR starts_at <= UTC_TIMESTAMP())
-       AND (expires_at IS NULL OR expires_at > UTC_TIMESTAMP())
+       AND (starts_at IS NULL OR starts_at <= CURRENT_TIMESTAMP)
+       AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
      LIMIT 1${lock ? ' FOR UPDATE' : ''}`,
     [companyId, code],
   )
@@ -163,10 +207,12 @@ async function loadCoupon(executor, code, subtotalCents, { lock = false, company
 
   if (coupon.usage_limit !== null) {
     const [[usage]] = await executor.execute(
-      'SELECT COUNT(*) AS used_count FROM coupon_redemptions WHERE coupon_id = ?',
+      'SELECT COUNT(*) AS used_count FROM coupon_redemptions WHERE coupon_id = $1',
       [coupon.id],
     )
-    if (Number(usage?.used_count ?? 0) >= Number(coupon.usage_limit)) {
+    const usedCount = safeDatabaseInteger(usage?.used_count ?? 0, 'coupon redemption count')
+    const usageLimit = safeDatabaseInteger(coupon.usage_limit, 'coupon usage limit')
+    if (usedCount >= usageLimit) {
       throw new ApiError(400, 'COUPON_LIMIT_REACHED', 'That coupon has reached its usage limit.')
     }
   }
@@ -192,13 +238,13 @@ async function loadShipping(executor, { city, region }, subtotalAfterDiscountCen
     `SELECT currency, default_shipping_fee, free_shipping_threshold,
             cash_on_delivery_enabled
      FROM shipping_settings
-     WHERE company_id = ?${lock ? ' FOR UPDATE' : ''}`,
+     WHERE company_id = $1${lock ? ' FOR UPDATE' : ''}`,
     [companyId],
   )
   let companyCurrency = 'PKR'
   if (!settingsRows[0]) {
     const [companyRows] = await executor.execute(
-      'SELECT currency FROM companies WHERE id = ? LIMIT 1',
+      'SELECT currency FROM companies WHERE id = $1 LIMIT 1',
       [companyId],
     )
     companyCurrency = companyRows[0]?.currency ?? companyCurrency
@@ -217,10 +263,10 @@ async function loadShipping(executor, { city, region }, subtotalAfterDiscountCen
      JOIN shipping_zones zone ON zone.id = rate.shipping_zone_id
      WHERE rate.is_active = TRUE
        AND zone.is_active = TRUE
-       AND rate.company_id = ?
-       AND zone.company_id = ?
-       AND LOWER(TRIM(rate.city)) = LOWER(TRIM(?))
-       AND (rate.area IS NULL OR LOWER(TRIM(rate.area)) = LOWER(TRIM(?)))
+       AND rate.company_id = $1
+       AND zone.company_id = $2
+       AND LOWER(TRIM(rate.city)) = LOWER(TRIM($3))
+       AND (rate.area IS NULL OR LOWER(TRIM(rate.area)) = LOWER(TRIM($4)))
      ORDER BY CASE WHEN rate.area IS NULL THEN 1 ELSE 0 END, rate.id ASC
      LIMIT 1`,
     [companyId, companyId, city, region],
@@ -232,7 +278,7 @@ async function loadShipping(executor, { city, region }, subtotalAfterDiscountCen
             jazzcash_enabled, jazzcash_account_name,
             jazzcash_account_number, jazzcash_instructions
      FROM payment_settings
-     WHERE company_id = ?${lock ? ' FOR UPDATE' : ''}`,
+     WHERE company_id = $1${lock ? ' FOR UPDATE' : ''}`,
     [companyId],
   )
   const paymentSettings = paymentRows[0] ?? {}
@@ -247,23 +293,27 @@ async function loadShipping(executor, { city, region }, subtotalAfterDiscountCen
     currency: settings.currency,
     shippingZoneId: rate ? String(rate.shipping_zone_id) : null,
     shippingCents,
-    cashOnDeliveryEnabled: Number(settings.cash_on_delivery_enabled) === 1,
+    cashOnDeliveryEnabled: safeBoolean(settings.cash_on_delivery_enabled),
     deliveryEstimate: rate && (
       rate.minimum_delivery_days !== null || rate.maximum_delivery_days !== null
     )
       ? {
-          minimumDays: rate.minimum_delivery_days === null ? null : Number(rate.minimum_delivery_days),
-          maximumDays: rate.maximum_delivery_days === null ? null : Number(rate.maximum_delivery_days),
+          minimumDays: rate.minimum_delivery_days === null
+            ? null
+            : safeDatabaseInteger(rate.minimum_delivery_days, 'minimum delivery days'),
+          maximumDays: rate.maximum_delivery_days === null
+            ? null
+            : safeDatabaseInteger(rate.maximum_delivery_days, 'maximum delivery days'),
         }
       : null,
     paymentOptions: [
-      ...(Number(settings.cash_on_delivery_enabled) === 1
+      ...(safeBoolean(settings.cash_on_delivery_enabled)
         ? [{ method: 'cod', label: 'Cash on delivery' }]
         : []),
       ...['easypaisa', 'jazzcash'].flatMap((method) => {
         const prefix = method === 'easypaisa' ? 'easypaisa' : 'jazzcash'
         if (
-          Number(paymentSettings[`${prefix}_enabled`]) !== 1 ||
+          !safeBoolean(paymentSettings[`${prefix}_enabled`] ?? false) ||
           !paymentSettings[`${prefix}_account_name`] ||
           !paymentSettings[`${prefix}_account_number`]
         ) return []
@@ -355,7 +405,7 @@ async function findIdempotentOrder(executor, keyHash, requestHash, companyId) {
     `SELECT checkout.request_hash, checkout.order_id
      FROM checkout_idempotency_keys checkout
      JOIN orders order_record ON order_record.id = checkout.order_id
-     WHERE checkout.key_hash = ? AND order_record.company_id = ?
+     WHERE checkout.key_hash = $1 AND order_record.company_id = $2
      LIMIT 1`,
     [keyHash, companyId],
   )
@@ -385,7 +435,7 @@ async function readConfirmation(executor, orderId, companyId) {
             order_record.created_at, payment.method, payment.status AS payment_status
      FROM orders order_record
      JOIN payments payment ON payment.order_id = order_record.id
-     WHERE order_record.id = ? AND order_record.company_id = ?
+     WHERE order_record.id = $1 AND order_record.company_id = $2
      ORDER BY payment.id DESC
      LIMIT 1`,
     [orderId, companyId],
@@ -408,7 +458,7 @@ async function readConfirmation(executor, orderId, companyId) {
                       image.is_primary DESC, image.sort_order ASC, image.id ASC
              LIMIT 1)) AS image_url
      FROM order_items order_item
-     WHERE order_id = ?
+     WHERE order_id = $1
      ORDER BY id ASC`,
     [orderId],
   )
@@ -442,10 +492,16 @@ async function readConfirmation(executor, orderId, companyId) {
       : {
           minimumDays: order.estimated_delivery_minimum_days === null
             ? null
-            : Number(order.estimated_delivery_minimum_days),
+            : safeDatabaseInteger(
+              order.estimated_delivery_minimum_days,
+              'minimum delivery days',
+            ),
           maximumDays: order.estimated_delivery_maximum_days === null
             ? null
-            : Number(order.estimated_delivery_maximum_days),
+            : safeDatabaseInteger(
+              order.estimated_delivery_maximum_days,
+              'maximum delivery days',
+            ),
         },
     items: itemRows.map((item) => ({
       variantId: item.product_variant_id === null ? null : String(item.product_variant_id),
@@ -456,7 +512,7 @@ async function readConfirmation(executor, orderId, companyId) {
       size: item.size_snapshot,
       color: item.color_snapshot,
       image: item.image_url,
-      quantity: Number(item.quantity),
+      quantity: safeDatabaseInteger(item.quantity, 'order item quantity', { minimum: 1 }),
       unitPrice: item.unit_price,
       lineTotal: item.line_total,
     })),
@@ -515,7 +571,8 @@ export function createCheckoutService(pool) {
               estimated_delivery_maximum_days, status, currency,
               items_subtotal, shipping_total, discount_total, grand_total,
               customer_notes)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', $14, $15, $16, $17, $18, $19)
+           RETURNING id`,
           [
             companyId,
             quote.shippingZoneId,
@@ -547,7 +604,7 @@ export function createCheckoutService(pool) {
                 product_sku_snapshot, variant_sku_snapshot, size_snapshot,
                   color_snapshot, color_id_snapshot, product_image_snapshot,
                   unit_price, quantity, line_total)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
             [
               orderId,
               item.productId,
@@ -566,8 +623,8 @@ export function createCheckoutService(pool) {
           )
           const [stockResult] = await connection.execute(
             `UPDATE inventory
-             SET quantity = quantity - ?
-             WHERE variant_id = ? AND quantity >= ?`,
+             SET quantity = quantity - $1
+             WHERE variant_id = $2 AND quantity >= $3`,
             [item.quantity, item.variantId, item.quantity],
           )
           if (stockResult.affectedRows !== 1) {
@@ -580,7 +637,7 @@ export function createCheckoutService(pool) {
           await connection.execute(
             `INSERT INTO inventory_adjustments
                (variant_id, quantity_delta, reason, reference_type, reference_id, notes)
-             VALUES (?, ?, 'sale', 'order', ?, ?)`,
+             VALUES ($1, $2, 'sale', 'order', $3, $4)`,
             [
               item.variantId,
               -item.quantity,
@@ -592,32 +649,33 @@ export function createCheckoutService(pool) {
 
         const [paymentResult] = await connection.execute(
           `INSERT INTO payments (order_id, method, status, amount)
-           VALUES (?, ?, 'pending', ?)`,
+           VALUES ($1, $2, 'pending', $3)
+           RETURNING id`,
           [orderId, request.paymentMethod, quote.totals.total],
         )
         const paymentId = String(paymentResult.insertId)
         await connection.execute(
           `INSERT INTO payment_status_history
              (payment_id, previous_status, new_status, note)
-           VALUES (?, NULL, 'pending', 'Payment recorded at order placement.')`,
+           VALUES ($1, NULL, 'pending', 'Payment recorded at order placement.')`,
           [paymentId],
         )
         await connection.execute(
           `INSERT INTO order_status_history
              (order_id, previous_status, new_status, note)
-           VALUES (?, NULL, 'pending', 'Guest checkout order received.')`,
+           VALUES ($1, NULL, 'pending', 'Guest checkout order received.')`,
           [orderId],
         )
         if (quote.coupon) {
           await connection.execute(
             `INSERT INTO coupon_redemptions (coupon_id, order_id, discount_amount)
-             VALUES (?, ?, ?)`,
+             VALUES ($1, $2, $3)`,
             [quote.coupon.id, orderId, quote.totals.discount],
           )
         }
         await connection.execute(
           `INSERT INTO checkout_idempotency_keys (key_hash, request_hash, order_id)
-           VALUES (?, ?, ?)`,
+           VALUES ($1, $2, $3)`,
           [keyHash, requestHash, orderId],
         )
 
@@ -626,7 +684,7 @@ export function createCheckoutService(pool) {
         return confirmation
       } catch (error) {
         await connection.rollback()
-        if (['ER_DUP_ENTRY', 'INSUFFICIENT_STOCK', 'ITEM_UNAVAILABLE', 'COUPON_LIMIT_REACHED'].includes(error?.code)) {
+        if (['23505', 'INSUFFICIENT_STOCK', 'ITEM_UNAVAILABLE', 'COUPON_LIMIT_REACHED'].includes(error?.code)) {
           const duplicateOrderId = await findIdempotentOrder(
             database,
             keyHash,

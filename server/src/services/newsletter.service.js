@@ -12,13 +12,13 @@ export function createNewsletterService(pool, { logger = console } = {}) {
       }
 
       try {
-        await pool.execute(
-          'INSERT INTO newsletter_subscribers (company_id, email) VALUES (?, ?)',
+        await pool.query(
+          'INSERT INTO newsletter_subscribers (company_id, email) VALUES ($1, $2)',
           [companyId, email],
         )
         return { alreadySubscribed: false }
       } catch (error) {
-        if (error?.code === 'ER_DUP_ENTRY') {
+        if (error?.code === '23505') {
           return { alreadySubscribed: true }
         }
         logger.error('Newsletter subscription could not be stored.', {

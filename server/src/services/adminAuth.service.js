@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { isIP } from 'node:net'
 import { ApiError } from '../utils/ApiError.js'
 import { verifyPassword } from '../utils/passwordHash.js'
 import { ADMIN_SESSION_TTL_SECONDS, hashToken } from '../utils/adminSession.js'
@@ -8,6 +9,43 @@ function requirePool(pool) {
     throw new ApiError(503, 'DATABASE_UNAVAILABLE', 'The administrator service is temporarily unavailable.')
   }
   return pool
+}
+
+function ipAddressToBuffer(ipAddress) {
+  const version = typeof ipAddress === 'string' ? isIP(ipAddress) : 0
+  if (version === 0) return null
+  if (version === 4) {
+    return Buffer.from(ipAddress.split('.').map((octet) => Number(octet)))
+  }
+
+  let address = ipAddress.toLowerCase()
+  if (address.includes('.')) {
+    const lastColon = address.lastIndexOf(':')
+    const ipv4 = address.slice(lastColon + 1)
+    if (isIP(ipv4) !== 4) return null
+    const octets = ipv4.split('.').map((octet) => Number(octet))
+    address = `${address.slice(0, lastColon)}:${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`
+  }
+
+  const [left, right] = address.split('::')
+  const leftGroups = left ? left.split(':') : []
+  const rightGroups = right ? right.split(':') : []
+  const missingGroups = 8 - leftGroups.length - rightGroups.length
+  if ((address.includes('::') && missingGroups < 1) ||
+    (!address.includes('::') && missingGroups !== 0)) {
+    return null
+  }
+  const groups = [
+    ...leftGroups,
+    ...Array(Math.max(0, missingGroups)).fill('0'),
+    ...rightGroups,
+  ]
+  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) {
+    return null
+  }
+  const bytes = Buffer.alloc(16)
+  groups.forEach((group, index) => bytes.writeUInt16BE(Number.parseInt(group, 16), index * 2))
+  return bytes
 }
 
 function publicAdmin(admin) {
@@ -26,10 +64,10 @@ export function createAdminAuthService(pool) {
   return {
     async login(email, password, request) {
       const database = requirePool(pool)
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT id, email, password_hash, full_name, role, company_id
          FROM admin_users
-         WHERE email = ? AND is_active = TRUE
+         WHERE email = $1 AND is_active = TRUE
          LIMIT 1`,
         [email],
       )
@@ -52,29 +90,29 @@ export function createAdminAuthService(pool) {
 
       try {
         await connection.beginTransaction()
-        await connection.execute(
-          'DELETE FROM admin_sessions WHERE expires_at <= UTC_TIMESTAMP()',
+        await connection.query(
+          'DELETE FROM admin_sessions WHERE expires_at <= CURRENT_TIMESTAMP',
         )
-        await connection.execute(
-          'UPDATE admin_users SET last_login_at = UTC_TIMESTAMP() WHERE id = ?',
+        await connection.query(
+          'UPDATE admin_users SET last_login_at = CURRENT_TIMESTAMP WHERE id = $1',
           [admin.id],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_sessions
              (token_hash, admin_user_id, csrf_token_hash, expires_at)
-           VALUES (?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 8 HOUR))`,
+           VALUES ($1, $2, $3, CURRENT_TIMESTAMP + INTERVAL '8 hours')`,
           [tokenHash, admin.id, csrfToken],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details, ip_address)
-           VALUES (?, ?, 'admin.login.success', 'admin_user', ?, ?, ?)`,
+           VALUES ($1, $2, 'admin.login.success', 'admin_user', $3, $4, $5)`,
           [
             admin.id,
             admin.company_id,
             String(admin.id),
             JSON.stringify({ role: admin.role }),
-            request.ipAddress ?? null,
+            ipAddressToBuffer(request.ipAddress),
           ],
         )
         await connection.commit()
@@ -95,14 +133,14 @@ export function createAdminAuthService(pool) {
 
     async logout(request) {
       const database = requirePool(pool)
-      await database.execute(
-        'DELETE FROM admin_sessions WHERE token_hash = ?',
+      await database.query(
+        'DELETE FROM admin_sessions WHERE token_hash = $1',
         [request.adminSession.tokenHash],
       )
-      await database.execute(
+      await database.query(
         `INSERT INTO admin_audit_logs
            (admin_user_id, company_id, action, entity_type, entity_id, details)
-         VALUES (?, ?, 'admin.logout', 'admin_user', ?, JSON_OBJECT())`,
+         VALUES ($1, $2, 'admin.logout', 'admin_user', $3, '{}'::jsonb)`,
         [request.admin.id, request.admin.companyId, request.admin.id],
       )
     },

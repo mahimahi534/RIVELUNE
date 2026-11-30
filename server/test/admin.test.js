@@ -3,12 +3,46 @@ import { createServer } from 'node:http'
 import { Writable } from 'node:stream'
 import test from 'node:test'
 import { createApp } from '../src/app.js'
+import { createAdminController } from '../src/controllers/admin.controller.js'
 import { createCloudinaryImageStorage } from '../src/services/cloudinaryImageStorage.js'
+import { createAdminCatalogService } from '../src/services/adminCatalog.service.js'
+import { createAdminOrdersService } from '../src/services/adminOrders.service.js'
 import { hashPassword } from '../src/utils/passwordHash.js'
 
 const frontendOrigin = 'http://localhost:5173'
 const testPassword = 'Phase10-Test-Password-839!'
 const passwordHash = hashPassword(testPassword)
+
+function assertInsertReturnsId(sql, values) {
+  assert.match(sql, /RETURNING id\s*$/i)
+  assert.deepEqual(
+    Array.from(sql.matchAll(/\$(\d+)/g), ([, index]) => Number(index)),
+    values.map((_, index) => index + 1),
+  )
+}
+
+test('dashboard exposes global audit activity only to platform administrators', async () => {
+  async function getActivityQuery(role) {
+    const queries = []
+    const controller = createAdminController({
+      async execute(sql) {
+        queries.push(sql)
+        return [[], []]
+      },
+    })
+    await controller.getDashboard(
+      { companyId: '7', admin: { role } },
+      { json() {} },
+    )
+    return queries.find((sql) => sql.includes('FROM admin_audit_logs'))
+  }
+
+  const platformQuery = await getActivityQuery('platform_admin')
+  const companyQuery = await getActivityQuery('owner')
+  assert.match(platformQuery, /WHERE company_id = \$1 OR company_id IS NULL/)
+  assert.match(companyQuery, /WHERE company_id = \$1[\r\n]/)
+  assert.doesNotMatch(companyQuery, /OR company_id IS NULL/)
+})
 
 async function withServer(pool, callback, imageStorage) {
   const server = createServer(createApp({
@@ -58,17 +92,27 @@ function createAdminPool({ role = 'owner' } = {}) {
     payments: [],
     paymentReceipts: [],
     paymentHistory: [],
+    failOrderAudit: false,
+    orderCountResult: null,
     nextProductId: 10,
     nextCategoryId: 20,
     nextImageId: 30,
     nextColorId: 35,
     nextVariantId: 40,
   }
+  const transactionCalls = { begin: 0, commit: 0, rollback: 0, release: 0 }
 
   async function execute(sql, values = []) {
     state.calls.push({ sql, values })
 
-    if (sql.includes('FROM admin_users') && sql.includes('WHERE email = ?')) {
+    if (
+      state.failOrderAudit &&
+      sql.includes('INSERT INTO admin_audit_logs') &&
+      (sql.includes("'order.status.updated'") || sql.includes("'order.internal_note.added'"))
+    ) {
+      throw new Error('simulated order audit failure')
+    }
+    if (sql.includes('FROM admin_users') && sql.includes('WHERE email = $1')) {
       const email = values[0]
       return [[email === state.admin.email && state.admin.is_active ? state.admin : null].filter(Boolean), []]
     }
@@ -98,18 +142,30 @@ function createAdminPool({ role = 'owner' } = {}) {
       return [{ affectedRows: 1 }, []]
     }
     if (sql.startsWith('SELECT COUNT(*) AS total FROM orders order_record')) {
-      const filtered = sql.includes('WHERE order_record.status = ?')
-        ? state.orders.filter((order) => order.status === values[0])
-        : state.orders
-      return [[{ total: filtered.length }], []]
+      if (state.orderCountResult !== null) return [[{ total: state.orderCountResult }], []]
+      return [[{ total: getMatchingOrders(sql, values).length }], []]
     }
     if (sql.includes('FROM orders order_record')) {
-      const detail = sql.includes('WHERE order_record.id = ?')
-      const rows = detail
-        ? state.orders.filter((order) => order.id === String(values[0]))
-        : sql.includes('WHERE order_record.status = ?')
-          ? state.orders.filter((order) => order.status === values[0])
-          : state.orders
+      const orders = getMatchingOrders(sql, values)
+      const rows = orders.map((order) => {
+        const payments = state.payments
+          .filter((payment) => String(payment.order_id) === String(order.id))
+          .sort((first, second) => BigInt(second.id) > BigInt(first.id) ? 1 : -1)
+        const payment = payments[0]
+        return {
+          ...order,
+          company_id: order.company_id ?? '1',
+          payment_method: order.payment_method ?? payment?.method ?? null,
+          payment_status: order.payment_status ?? payment?.status ?? null,
+          item_count: order.item_count ??
+            state.orderItems.filter((item) => String(item.order_id) === String(order.id)).length,
+        }
+      })
+      if (sql.includes('LIMIT $') && !sql.includes('FOR UPDATE')) {
+        const offsetIndex = Number(sql.match(/OFFSET \$(\d+)/i)?.[1]) - 1
+        const limitIndex = Number(sql.match(/LIMIT \$(\d+)/i)?.[1]) - 1
+        return [rows.slice(values[offsetIndex], values[offsetIndex] + values[limitIndex]), []]
+      }
       return [rows, []]
     }
     if (sql.includes('FROM order_items')) {
@@ -126,25 +182,49 @@ function createAdminPool({ role = 'owner' } = {}) {
     }
     if (sql.includes('FROM payments payment')) {
       return [
-        state.payments.filter((payment) => payment.order_id === String(values[0])),
+        state.payments
+          .filter((payment) => payment.order_id === String(values[0]))
+          .sort((first, second) => BigInt(second.id) > BigInt(first.id) ? 1 : -1),
         [],
       ]
     }
-    if (sql.includes('FROM payment_receipts')) return [[], []]
-    if (sql.includes('FROM payment_status_history')) return [[], []]
+    if (sql.includes('FROM payment_receipts')) {
+      return [
+        state.paymentReceipts.filter((receipt) =>
+          values.map(String).includes(String(receipt.payment_id)),
+        ),
+        [],
+      ]
+    }
+    if (sql.includes('FROM payment_status_history')) {
+      return [
+        state.paymentHistory.filter((entry) =>
+          values.map(String).includes(String(entry.payment_id)),
+        ),
+        [],
+      ]
+    }
     if (sql.includes('FROM order_status_history')) {
       return [
         state.orderHistory.filter((item) => item.order_id === String(values[0])),
         [],
       ]
     }
+    if (sql.startsWith('SELECT id FROM orders WHERE id = $1')) {
+      const order = state.orders.find((candidate) =>
+        String(candidate.id) === String(values[0]) &&
+        String(candidate.company_id ?? '1') === String(values[1]),
+      )
+      return [order ? [{ id: order.id }] : [], []]
+    }
     if (sql.includes('INSERT INTO admin_audit_logs')) {
       state.audits.push({ sql, values })
-      return [{ affectedRows: 1, insertId: state.audits.length }, []]
+      return [{ affectedRows: 1 }, []]
     }
     if (sql.startsWith('UPDATE admin_users SET last_login_at')) return [{ affectedRows: 1 }, []]
 
     if (sql.startsWith('INSERT INTO products')) {
+      assertInsertReturnsId(sql, values)
       const match = sql.match(/INSERT INTO products\s*\(([^)]+)\)/i)
       const columns = match[1].split(',').map((column) => column.trim())
       const row = Object.fromEntries(columns.map((column, index) => [column, values[index]]))
@@ -153,7 +233,7 @@ function createAdminPool({ role = 'owner' } = {}) {
       )
       if (duplicate) {
         const error = new Error('duplicate key')
-        error.code = 'ER_DUP_ENTRY'
+        error.code = '23505'
         throw error
       }
       const id = String(state.nextProductId++)
@@ -204,9 +284,9 @@ function createAdminPool({ role = 'owner' } = {}) {
       return [[{ max_order: maxOrder }], []]
     }
     if (sql.includes('MAX(color_sort_order)') && sql.includes('MAX(sort_order)') && sql.includes('FROM product_images')) {
-      const productId = String(values[1])
+      const productId = String(values[0])
       const images = state.images.get(productId) ?? []
-      const colorId = values[2] == null ? null : String(values[2])
+      const colorId = values[1] == null ? null : String(values[1])
       const colorImages = images.filter((image) =>
         (image.color_id == null ? null : String(image.color_id)) === colorId,
       )
@@ -235,37 +315,50 @@ function createAdminPool({ role = 'owner' } = {}) {
           .reduce((total, variant) => total + Number(variant.quantity ?? 0), 0),
       })), []]
     }
-    if (sql.includes('FROM product_colors') && sql.includes('WHERE product_id = ? AND name = ?')) {
+    if (sql.includes('FROM product_colors') && sql.includes('WHERE product_id = $1 AND name = $2')) {
       const color = (state.productColors.get(String(values[0])) ?? [])
         .find((item) => item.name === values[1])
       return [color ? [{ id: color.id, name: color.name, color_hex: color.color_hex }] : [], []]
     }
-    if (sql.includes('FROM product_colors') && sql.includes('WHERE id = ? AND product_id = ?')) {
+    if (sql.includes('FROM product_colors') && sql.includes('WHERE id = $1 AND product_id = $2')) {
       const color = (state.productColors.get(String(values[1])) ?? [])
         .find((item) => item.id === String(values[0]))
       return [color ? [{ ...color }] : [], []]
     }
-    if (sql.includes('FROM product_colors') && sql.includes('WHERE product_id = ? AND id = ?')) {
+    if (sql.includes('FROM product_colors') && sql.includes('WHERE product_id = $1 AND id = $2')) {
       const color = (state.productColors.get(String(values[0])) ?? [])
         .find((item) => item.id === String(values[1]))
       return [color ? [{ id: color.id, name: color.name, color_hex: color.color_hex }] : [], []]
     }
     if (sql.startsWith('INSERT INTO product_colors')) {
+      assertInsertReturnsId(sql, values)
       const id = String(state.nextColorId++)
       const [productId, name, colorHex, sortOrder] = values
       const color = { id, product_id: String(productId), name, color_hex: colorHex, sort_order: sortOrder, is_active: 1 }
       state.productColors.set(String(productId), [...(state.productColors.get(String(productId)) ?? []), color])
       return [{ affectedRows: 1, insertId: id }, []]
     }
-    if (sql.startsWith('UPDATE product_colors SET')) {
-      const colorId = String(sql.includes('WHERE id = ? AND product_id = ?') ? values[2] : values[1])
+    if (/^\s*UPDATE product_colors\s+SET/.test(sql)) {
+      const colorId = String(sql.includes('WHERE id = $4 AND product_id = $5') ? values[3] : values[1])
       const color = [...state.productColors.values()].flat().find((item) => item.id === colorId)
       if (!color) return [{ affectedRows: 0 }, []]
-      if (sql.includes('SET name = ?, color_hex = ?')) {
+      if (sql.includes('SET name = $1, color_hex = $2')) {
         color.name = values[0]
         color.color_hex = values[1]
+        color.is_active = values[2]
       } else {
         color.color_hex = values[0]
+      }
+      return [{ affectedRows: 1 }, []]
+    }
+    if (
+      sql.startsWith('UPDATE product_variants SET is_active = FALSE WHERE product_id = $1') ||
+      sql.startsWith('UPDATE product_variants SET is_active = TRUE WHERE product_id = $1')
+    ) {
+      const [productId, colorId] = values
+      const isActive = sql.includes('is_active = TRUE')
+      for (const variant of state.variants.get(String(productId)) ?? []) {
+        if (String(variant.color_id) === String(colorId)) variant.is_active = isActive ? 1 : 0
       }
       return [{ affectedRows: 1 }, []]
     }
@@ -276,12 +369,13 @@ function createAdminPool({ role = 'owner' } = {}) {
       ]
     }
     if (
+      sql.trimStart().startsWith('SELECT') &&
       sql.includes('FROM product_images') &&
-      sql.includes('WHERE product_id = ?') &&
-      !sql.includes('WHERE id = ? AND product_id = ?')
+      sql.includes('WHERE product_id = $1') &&
+      !sql.includes('WHERE id = $1 AND product_id = $2')
     ) {
       let images = state.images.get(String(values[0])) ?? []
-      if (sql.includes('color_id <=> ?')) {
+      if (sql.includes('color_id IS NOT DISTINCT FROM $2')) {
         const colorId = values[1] == null ? null : String(values[1])
         images = images.filter((image) =>
           (image.color_id == null ? null : String(image.color_id)) === colorId,
@@ -295,7 +389,7 @@ function createAdminPool({ role = 'owner' } = {}) {
         .find((item) => item.id === String(imageId))
       return [image ? [{ ...image }] : [], []]
     }
-    if (sql.startsWith('UPDATE product_images SET is_primary = FALSE WHERE product_id = ?')) {
+    if (sql.startsWith('UPDATE product_images SET is_primary = FALSE WHERE product_id = $1')) {
       for (const image of state.images.get(String(values[0])) ?? []) image.is_primary = 0
       return [{ affectedRows: 1 }, []]
     }
@@ -306,7 +400,7 @@ function createAdminPool({ role = 'owner' } = {}) {
       }
       return [{ affectedRows: 1 }, []]
     }
-    if (sql.startsWith('UPDATE product_images SET sort_order = ?, is_primary = FALSE')) {
+    if (sql.startsWith('UPDATE product_images SET sort_order = $1, is_primary = FALSE')) {
       const [sortOrder, imageId, productId] = values
       const image = (state.images.get(String(productId)) ?? [])
         .find((item) => item.id === String(imageId))
@@ -316,7 +410,7 @@ function createAdminPool({ role = 'owner' } = {}) {
       }
       return [{ affectedRows: image ? 1 : 0 }, []]
     }
-    if (sql.startsWith('UPDATE product_images SET is_primary = TRUE WHERE id = ?')) {
+    if (sql.startsWith('UPDATE product_images SET is_primary = TRUE WHERE id = $1')) {
       const [imageId, productId] = values
       const image = (state.images.get(String(productId)) ?? [])
         .find((item) => item.id === String(imageId))
@@ -343,7 +437,7 @@ function createAdminPool({ role = 'owner' } = {}) {
       if (image) image.is_color_primary = 1
       return [{ affectedRows: image ? 1 : 0 }, []]
     }
-    if (sql.includes('SET color_sort_order = ?')) {
+    if (sql.includes('SET color_sort_order = $1')) {
       const [sortOrder, isPrimary, imageId, productId, colorId] = values
       const image = (state.images.get(String(productId)) ?? [])
         .find((item) => item.id === String(imageId) &&
@@ -355,9 +449,13 @@ function createAdminPool({ role = 'owner' } = {}) {
       }
       return [{ affectedRows: image ? 1 : 0 }, []]
     }
-    if (sql.startsWith('UPDATE product_images SET color_name = ? WHERE color_id = ?')) {
-      for (const image of [...state.images.values()].flat()) {
-        if (String(image.color_id) === String(values[1])) image.color_name = values[0]
+    if (
+      /^\s*UPDATE product_images\s+SET color_name = \$1/.test(sql) &&
+      sql.includes('WHERE product_id = $2 AND color_id = $3')
+    ) {
+      const [colorName, productId, colorId] = values
+      for (const image of state.images.get(String(productId)) ?? []) {
+        if (String(image.color_id) === String(colorId)) image.color_name = colorName
       }
       return [{ affectedRows: 1 }, []]
     }
@@ -376,7 +474,7 @@ function createAdminPool({ role = 'owner' } = {}) {
       return [variant ? [{ ...variant }] : [], []]
     }
     if (sql.startsWith('SELECT id FROM product_variants')) {
-      if (sql.includes('color_name = ?')) {
+      if (sql.includes('color_name = $2')) {
         const variant = (state.variants.get(String(values[0])) ?? [])
           .find((item) => item.color_name === values[1])
         return [variant ? [{ id: variant.id }] : [], []]
@@ -389,6 +487,7 @@ function createAdminPool({ role = 'owner' } = {}) {
     }
     if (sql.startsWith('SELECT id, image_url, alt_text')) return [[], []]
     if (sql.startsWith('INSERT INTO product_variants')) {
+      assertInsertReturnsId(sql, values)
       const columns = sql.match(/INSERT INTO product_variants\s*\(([^)]+)\)/i)[1]
         .split(',').map((column) => column.trim())
       const inserted = Object.fromEntries(columns.map((column, index) => [column, values[index]]))
@@ -396,7 +495,7 @@ function createAdminPool({ role = 'owner' } = {}) {
       const duplicate = [...state.variants.values()].flat().some((item) => item.sku === sku)
       if (duplicate) {
         const error = new Error('duplicate key')
-        error.code = 'ER_DUP_ENTRY'
+        error.code = '23505'
         throw error
       }
       const id = String(state.nextVariantId++)
@@ -423,23 +522,41 @@ function createAdminPool({ role = 'owner' } = {}) {
       }
       return [{ affectedRows: 1 }, []]
     }
-    if (sql.startsWith('UPDATE product_variants SET')) {
-      if (sql.startsWith('UPDATE product_variants SET color_hex = ? WHERE color_id = ?')) {
-        for (const variant of [...state.variants.values()].flat()) {
-          if (String(variant.color_id) === String(values[1])) variant.color_hex = values[0]
+    if (/^\s*UPDATE product_variants\s+SET/.test(sql)) {
+      if (
+        sql.includes('SET is_active = FALSE') || sql.includes('SET is_active = TRUE')
+      ) {
+        const [productId, colorId] = values
+        const isActive = sql.includes('is_active = TRUE')
+        for (const variant of state.variants.get(String(productId)) ?? []) {
+          if (String(variant.color_id) === String(colorId)) variant.is_active = isActive ? 1 : 0
         }
         return [{ affectedRows: 1 }, []]
       }
-      if (sql.startsWith('UPDATE product_variants SET color_name = ?, color_hex = ? WHERE color_id = ?')) {
-        for (const variant of [...state.variants.values()].flat()) {
-          if (String(variant.color_id) === String(values[2])) {
-            variant.color_name = values[0]
-            variant.color_hex = values[1]
+      if (
+        sql.includes('SET color_hex = $1') &&
+        sql.includes('WHERE product_id = $2 AND color_id = $3')
+      ) {
+        const [colorHex, productId, colorId] = values
+        for (const variant of state.variants.get(String(productId)) ?? []) {
+          if (String(variant.color_id) === String(colorId)) variant.color_hex = colorHex
+        }
+        return [{ affectedRows: 1 }, []]
+      }
+      if (
+        sql.includes('SET color_name = $1, color_hex = $2') &&
+        sql.includes('WHERE product_id = $3 AND color_id = $4')
+      ) {
+        const [colorName, colorHex, productId, colorId] = values
+        for (const variant of state.variants.get(String(productId)) ?? []) {
+          if (String(variant.color_id) === String(colorId)) {
+            variant.color_name = colorName
+            variant.color_hex = colorHex
           }
         }
         return [{ affectedRows: 1 }, []]
       }
-      const variantId = sql.includes('AND product_id = ?') ? values.at(-2) : values.at(-1)
+      const variantId = sql.includes('AND product_id = $') ? values.at(-2) : values.at(-1)
       const variant = [...state.variants.values()].flat().find((item) => item.id === String(variantId))
       if (!variant) return [{ affectedRows: 0 }, []]
       const fields = sql.slice(sql.indexOf('SET ') + 4, sql.lastIndexOf('WHERE id ='))
@@ -449,12 +566,13 @@ function createAdminPool({ role = 'owner' } = {}) {
     }
 
     if (sql.startsWith('INSERT INTO categories')) {
+      assertInsertReturnsId(sql, values)
       const match = sql.match(/INSERT INTO categories\s*\(([^)]+)\)/i)
       const columns = match[1].split(',').map((column) => column.trim())
       const row = Object.fromEntries(columns.map((column, index) => [column, values[index]]))
       if ([...state.categories.values()].some((item) => item.slug === row.slug)) {
         const error = new Error('duplicate key')
-        error.code = 'ER_DUP_ENTRY'
+        error.code = '23505'
         throw error
       }
       const id = String(state.nextCategoryId++)
@@ -468,7 +586,16 @@ function createAdminPool({ role = 'owner' } = {}) {
       })
       return [{ affectedRows: 1, insertId: id }, []]
     }
-    if (sql.includes('FROM categories category') && sql.includes('WHERE category.id = ?')) {
+    if (sql.startsWith('SELECT id FROM categories WHERE id = $1 AND company_id = $2')) {
+      const category = state.categories.get(String(values[0]))
+      return [
+        category && String(category.company_id) === String(values[1])
+          ? [{ id: category.id }]
+          : [],
+        [],
+      ]
+    }
+    if (sql.includes('FROM categories category') && sql.includes('WHERE category.id = $1')) {
       const category = state.categories.get(String(values[0]))
       return [category ? [{ ...category }] : [], []]
     }
@@ -485,6 +612,13 @@ function createAdminPool({ role = 'owner' } = {}) {
       return [{ affectedRows: 1 }, []]
     }
     if (sql.startsWith('UPDATE inventory SET quantity')) {
+      if (sql.includes('quantity = quantity + $1')) {
+        const [delta, variantId] = values
+        const exists = state.inventory.has(String(variantId))
+        if (!exists) return [{ affectedRows: 0 }, []]
+        state.inventory.set(String(variantId), Number(state.inventory.get(String(variantId))) + Number(delta))
+        return [{ affectedRows: 1 }, []]
+      }
       state.inventory.set(String(values[1]), values[0])
       return [{ affectedRows: 1 }, []]
     }
@@ -492,7 +626,37 @@ function createAdminPool({ role = 'owner' } = {}) {
       state.adjustments.push(values)
       return [{ affectedRows: 1 }, []]
     }
+    if (sql.startsWith('UPDATE orders SET status = $1')) {
+      const [status, id, companyId] = values
+      const order = state.orders.find((candidate) =>
+        String(candidate.id) === String(id) &&
+        String(candidate.company_id ?? '1') === String(companyId),
+      )
+      if (order) order.status = status
+      return [{ affectedRows: order ? 1 : 0 }, []]
+    }
+    if (sql.startsWith('INSERT INTO order_status_history')) {
+      const [orderId, adminId, previousStatus, newStatus, note] = values
+      state.orderHistory.push({
+        order_id: String(orderId),
+        changed_by_admin_id: String(adminId),
+        previous_status: previousStatus,
+        new_status: newStatus,
+        note,
+      })
+      return [{ affectedRows: 1 }, []]
+    }
+    if (sql.startsWith('INSERT INTO order_internal_notes')) {
+      const [orderId, adminId, note] = values
+      state.internalNotes.push({
+        order_id: String(orderId),
+        admin_user_id: String(adminId),
+        note,
+      })
+      return [{ affectedRows: 1 }, []]
+    }
     if (sql.startsWith('INSERT INTO product_images')) {
+      assertInsertReturnsId(sql, values)
       const id = String(state.nextImageId++)
       const [
         productId,
@@ -533,7 +697,7 @@ function createAdminPool({ role = 'owner' } = {}) {
       state.images.set(String(productId), images)
       return [{ affectedRows: 1, insertId: id }, []]
     }
-    if (sql.startsWith('DELETE FROM product_images WHERE id = ? AND product_id = ?')) {
+    if (sql.startsWith('DELETE FROM product_images WHERE id = $1 AND product_id = $2')) {
       const [imageId, productId] = values
       const images = state.images.get(String(productId)) ?? []
       const retained = images.filter((image) => image.id !== String(imageId))
@@ -541,23 +705,91 @@ function createAdminPool({ role = 'owner' } = {}) {
       return [{ affectedRows: images.length - retained.length }, []]
     }
 
-    return [{ affectedRows: 1, insertId: 1 }, []]
+    return [{ affectedRows: 1 }, []]
+  }
+
+  function getMatchingOrders(sql, values) {
+    const idParameter = sql.match(/order_record\.id = \$(\d+)/)
+    const companyParameter = sql.match(/order_record\.company_id = \$(\d+)/)
+    let rows = state.orders.filter((order) =>
+      !companyParameter ||
+      String(order.company_id ?? '1') === String(values[Number(companyParameter[1]) - 1]),
+    )
+    if (idParameter) {
+      rows = rows.filter((order) =>
+        String(order.id) === String(values[Number(idParameter[1]) - 1]),
+      )
+    }
+    const statusParameter = sql.match(/order_record\.status = \$(\d+)/)
+    if (statusParameter) {
+      rows = rows.filter((order) =>
+        order.status === values[Number(statusParameter[1]) - 1],
+      )
+    }
+    const paymentStatusParameter = sql.match(/payment_filter\.status = \$(\d+)/)
+    if (paymentStatusParameter) {
+      const paymentStatus = values[Number(paymentStatusParameter[1]) - 1]
+      rows = rows.filter((order) =>
+        (order.payment_status === paymentStatus) ||
+        state.payments.some((payment) =>
+          String(payment.order_id) === String(order.id) && payment.status === paymentStatus,
+        ),
+      )
+    }
+    const searchParameters = Array.from(
+      sql.matchAll(/order_record\.(order_number|customer_phone) ILIKE \$(\d+)/g),
+      ([, column, index]) => ({ column, pattern: String(values[Number(index) - 1]) }),
+    )
+    if (searchParameters.length > 0) {
+      rows = rows.filter((order) => searchParameters.some(({ column, pattern }) => {
+        const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          .replace(/%/g, '.*')
+          .replace(/_/g, '.')
+        return new RegExp(`^${escaped}$`, 'i').test(String(order[column] ?? ''))
+      }))
+    }
+    if (!idParameter) {
+      rows.sort((first, second) => {
+        const byDate = String(second.created_at ?? '').localeCompare(String(first.created_at ?? ''))
+        return byDate || (BigInt(second.id) > BigInt(first.id) ? 1 : -1)
+      })
+    }
+    return rows
   }
 
   return {
     state,
     pool: {
       execute,
+      query: execute,
       async getConnection() {
+        let snapshot
         return {
           execute,
-          async beginTransaction() {},
-          async commit() {},
-          async rollback() {},
-          release() {},
+          query: execute,
+          async beginTransaction() {
+            transactionCalls.begin += 1
+            snapshot = structuredClone(state)
+          },
+          async commit() {
+            transactionCalls.commit += 1
+            snapshot = null
+          },
+          async rollback() {
+            transactionCalls.rollback += 1
+            if (!snapshot) return
+            for (const [key, value] of Object.entries(snapshot)) {
+              if (key !== 'calls') state[key] = value
+            }
+            snapshot = null
+          },
+          release() {
+            transactionCalls.release += 1
+          },
         }
       },
     },
+    transactionCalls,
   }
 }
 
@@ -884,20 +1116,11 @@ test('category creation and image-reference validation use the authenticated API
     assert.equal(category.isActive, true)
     assert.ok(mock.state.audits.some(({ values }) => values.includes('category.created')))
 
-    const categoryUpdate = await send(baseUrl, `/api/admin/categories/${category.id}`, {
-      method: 'PATCH',
-      cookie: session.cookie,
-      csrfToken: session.body.csrfToken,
-      body: { isActive: false },
-    })
-    assert.equal(categoryUpdate.status, 200)
-    assert.equal((await categoryUpdate.json()).category.isActive, false)
-
     const productResponse = await send(baseUrl, '/api/admin/products', {
       method: 'POST',
       cookie: session.cookie,
       csrfToken: session.body.csrfToken,
-      body: productBody(),
+      body: productBody({ categoryId: category.id }),
     })
 
     const { product } = await productResponse.json()
@@ -908,6 +1131,18 @@ test('category creation and image-reference validation use the authenticated API
       body: { name: 'Oat', colorHex: '#d8cbb7' },
     })
     const { color } = await colorResponse.json()
+    assert.equal(mock.state.products.get(product.id).category_id, category.id)
+    assert.deepEqual(mock.state.productColors.get(product.id).map(({ name }) => name), ['Oat'])
+
+    const categoryUpdate = await send(baseUrl, `/api/admin/categories/${category.id}`, {
+      method: 'PATCH',
+      cookie: session.cookie,
+      csrfToken: session.body.csrfToken,
+      body: { isActive: false },
+    })
+    assert.equal(categoryUpdate.status, 200)
+    assert.equal((await categoryUpdate.json()).category.isActive, false)
+
     mock.state.variants.set(product.id, [{
       id: '40',
       sku: 'TEST-LN-001-OAT-S',
@@ -1153,6 +1388,34 @@ test('four uploaded colour galleries persist after reload and remain isolated to
 
   await withServer(mock.pool, async (baseUrl) => {
     const session = await login(baseUrl)
+    const otherProductId = '999'
+    mock.state.products.set(otherProductId, {
+      id: otherProductId,
+      company_id: '1',
+      category_id: null,
+      name: 'Another Test Product',
+      slug: 'another-test-product',
+      sku: 'TEST-LN-002',
+      description: 'A separate product for color isolation testing.',
+      price: '12900.50',
+      sale_price: null,
+      currency: 'PKR',
+      status: 'draft',
+      fabric: null,
+      fit: null,
+      pattern: null,
+      season: null,
+      occasion: null,
+      care_instructions: null,
+      size_guide: null,
+      created_at: '2026-11-23 12:00:00',
+      updated_at: '2026-11-23 12:00:00',
+      category_name: null,
+      category_slug: null,
+    })
+    mock.state.productColors.set(otherProductId, [])
+    mock.state.images.set(otherProductId, [])
+    mock.state.variants.set(otherProductId, [])
     const productResponse = await send(baseUrl, '/api/admin/products', {
       method: 'POST',
       cookie: session.cookie,
@@ -1177,6 +1440,18 @@ test('four uploaded colour galleries persist after reload and remain isolated to
       assert.equal(response.status, 201)
       colors.push((await response.json()).color)
     }
+
+    const otherProductDetailResponse = await send(
+      baseUrl,
+      `/api/admin/products/${otherProductId}`,
+      { cookie: session.cookie },
+    )
+    assert.equal(otherProductDetailResponse.status, 200)
+    assert.deepEqual((await otherProductDetailResponse.json()).product.colors, [])
+    assert.equal(
+      mock.state.productColors.get(otherProductId).some((color) => color.name === 'Burgundy'),
+      false,
+    )
 
     const missingCsrf = await send(baseUrl, `/api/admin/products/${product.id}/images/upload`, {
       method: 'POST',
@@ -1466,6 +1741,20 @@ test('variant creation and activation are audited and retain stock values', asyn
           addedImages.push((await response.json()).image)
         }
 
+        mock.state.variants.set('999', [{
+          id: '9991',
+          product_id: '999',
+          color_id: black.id,
+          color_name: 'Black',
+          color_hex: '#000000',
+        }])
+        mock.state.images.set('999', [{
+          id: '9992',
+          product_id: '999',
+          color_id: black.id,
+          color_name: 'Black',
+        }])
+
         const detailResponse = await send(baseUrl, `/api/admin/products/${product.id}`, {
           cookie: session.cookie,
         })
@@ -1487,6 +1776,29 @@ test('variant creation and activation are audited and retain stock values', asyn
         assert.equal(renameResponse.status, 200)
         const renamed = (await renameResponse.json()).color
         assert.equal(renamed.name, 'Coal')
+
+        const catalogService = createAdminCatalogService(mock.pool)
+        const admin = { id: mock.state.admin.id, companyId: mock.state.admin.company_id }
+        await catalogService.updateProductColor(product.id, black.id, { isActive: false }, admin)
+        assert.equal(
+          mock.state.productColors.get(product.id).find((color) => color.id === black.id).is_active,
+          false,
+        )
+        assert.ok(mock.state.variants.get(product.id).every((variant) =>
+          variant.color_id !== black.id || variant.is_active === 0,
+        ))
+
+        await catalogService.updateProductColor(product.id, black.id, { isActive: true }, admin)
+        assert.ok(mock.state.calls.some(({ sql }) =>
+          sql.startsWith('UPDATE product_variants SET is_active = TRUE WHERE product_id = $1'),
+        ))
+        assert.equal(
+          mock.state.productColors.get(product.id).find((color) => color.id === black.id).is_active,
+          true,
+        )
+        assert.ok(mock.state.variants.get(product.id).every((variant) =>
+          variant.color_id !== black.id || variant.is_active === 1,
+        ))
 
         const orderResponse = await send(baseUrl, `/api/admin/products/${product.id}/images/color-order`, {
           method: 'PATCH',
@@ -1514,6 +1826,23 @@ test('variant creation and activation are audited and retain stock values', asyn
         ))
         assert.ok(mock.state.images.get(product.id).filter((image) => image.color_id === black.id)
           .every((image) => image.color_name === 'Coal'))
+        assert.equal(mock.state.variants.get('999')[0].color_name, 'Black')
+        assert.equal(mock.state.variants.get('999')[0].color_hex, '#000000')
+        assert.equal(mock.state.images.get('999')[0].color_name, 'Black')
+        assert.ok(mock.state.calls.some(({ sql, values }) =>
+          sql.includes('UPDATE product_variants') &&
+          sql.includes('WHERE product_id = $3 AND color_id = $4') &&
+          values[2] === product.id &&
+          values[3] === black.id,
+        ))
+        assert.ok(mock.state.calls.some(({ sql }) =>
+          sql.includes('FROM products p') && sql.includes('FOR UPDATE OF p'),
+        ))
+        const aggregateLocks = mock.state.calls.filter(({ sql }) =>
+          sql.includes('MAX(sort_order)') || sql.includes('MAX(color_sort_order)'),
+        )
+        assert.ok(aggregateLocks.length > 0)
+        assert.ok(aggregateLocks.every(({ sql }) => !sql.includes('FOR UPDATE')))
         assert.ok(mock.state.audits.some(({ values }) => values.includes('product.color.created')))
         assert.ok(mock.state.audits.some(({ values }) => values.includes('product.color.updated')))
       }, imageStorage.storage)
@@ -1541,10 +1870,13 @@ test('variant creation and activation are audited and retain stock values', asyn
       method: 'PATCH',
       cookie: session.cookie,
       csrfToken: session.body.csrfToken,
-      body: { isActive: false },
+      body: { size: 'Custom XL', isActive: false },
     })
     assert.equal(update.status, 200)
-    assert.equal((await update.json()).variant.isActive, false)
+    assert.deepEqual(
+      ((await update.json()).variant),
+      { id: variant.id, size: 'Custom XL', isActive: false },
+    )
     assert.ok(mock.state.audits.some(({ values }) => values.includes('product.variant.created')))
   })
 })
@@ -1668,5 +2000,368 @@ test('admin cookie mutations require the CSRF token and trusted origin', async (
     })
     assert.equal(missingCsrf.status, 403)
     assert.equal((await missingCsrf.json()).error.code, 'CSRF_VALIDATION_FAILED')
+  })
+})
+
+function orderFixture(id, overrides = {}) {
+  return {
+    id: String(id),
+    company_id: '1',
+    order_number: `RL-${id}`,
+    customer_name: 'Amina Khan',
+    customer_phone: '+923001234567',
+    customer_email: 'amina@example.test',
+    delivery_country: 'PK',
+    delivery_city: 'Lahore',
+    delivery_area: 'Punjab',
+    delivery_address: '12 Example Street',
+    delivery_instructions: null,
+    estimated_delivery_minimum_days: null,
+    estimated_delivery_maximum_days: null,
+    customer_notes: null,
+    status: 'pending',
+    payment_method: 'cod',
+    payment_status: 'pending',
+    currency: 'PKR',
+    items_subtotal: '200.00',
+    discount_total: '0.00',
+    shipping_total: '250.00',
+    grand_total: '450.00',
+    item_count: 0,
+    created_at: '2026-11-24 10:00:00',
+    updated_at: '2026-11-24 10:00:00',
+    ...overrides,
+  }
+}
+
+test('admin order listing binds optional filters and pagination in PostgreSQL order and isolates companies', async () => {
+  const mock = createAdminPool()
+  mock.state.orders.push(
+    orderFixture('101', { created_at: '2026-11-25 10:00:00', item_count: '0' }),
+    orderFixture('102', { created_at: '2026-11-24 10:00:00', item_count: '0' }),
+    orderFixture('103', { company_id: '2', created_at: '2026-11-26 10:00:00' }),
+    orderFixture('104', { status: 'confirmed', created_at: '2026-11-27 10:00:00' }),
+  )
+  const service = createAdminOrdersService(mock.pool)
+  const result = await service.listOrders({
+    status: 'pending',
+    paymentStatus: 'pending',
+    search: '03001234567',
+    page: 2,
+    limit: 1,
+  }, '1')
+
+  assert.deepEqual(result.items.map((order) => order.id), ['102'])
+  assert.deepEqual(result.pagination, { page: 2, limit: 1, total: 2, totalPages: 2 })
+  const [countCall, pageCall, itemsCall] = mock.state.calls.filter(({ sql }) =>
+    sql.includes('FROM orders order_record') ||
+    sql.includes('FROM order_items'),
+  )
+  assert.deepEqual(countCall.values, [
+    '1',
+    'pending',
+    'pending',
+    '%03001234567%',
+    '%03001234567%',
+    '%+923001234567%',
+  ])
+  assert.match(countCall.sql, /company_id = \$1/)
+  assert.match(countCall.sql, /status = \$2/)
+  assert.match(countCall.sql, /payment_filter\.status = \$3/)
+  assert.match(countCall.sql, /order_number ILIKE \$4/)
+  assert.match(pageCall.sql, /LIMIT \$7 OFFSET \$8/)
+  assert.deepEqual(pageCall.values, [...countCall.values, 1, 1])
+  assert.match(itemsCall.sql, /order_id IN \(\$1\)/)
+  assert.deepEqual(itemsCall.values, ['102'])
+  await assert.rejects(
+    createAdminOrdersService(mock.pool).getOrder('103', '1'),
+    { code: 'ORDER_NOT_FOUND' },
+  )
+})
+
+test('admin order details preserve string IDs and number dynamic item, receipt, and history parameters', async () => {
+  const mock = createAdminPool()
+  const orderId = '9007199254740993'
+  mock.state.orders.push(orderFixture(orderId, {
+    item_count: '2',
+    estimated_delivery_minimum_days: '2',
+    estimated_delivery_maximum_days: 5,
+  }))
+  mock.state.orderItems.push(
+    {
+      order_id: orderId,
+      product_name_snapshot: 'The Relaxed Tee',
+      product_sku_snapshot: 'RL-TEE-001',
+      variant_sku_snapshot: 'RL-TEE-OAT-S',
+      size_snapshot: 'S',
+      color_snapshot: 'Oat',
+      unit_price: '100.00',
+      quantity: '2',
+      line_total: '200.00',
+    },
+    {
+      order_id: orderId,
+      product_name_snapshot: 'The Relaxed Tee',
+      product_sku_snapshot: 'RL-TEE-001',
+      variant_sku_snapshot: 'RL-TEE-OAT-M',
+      size_snapshot: 'M',
+      color_snapshot: 'Oat',
+      unit_price: '100.00',
+      quantity: '1',
+      line_total: '100.00',
+    },
+  )
+  mock.state.payments.push(
+    {
+      id: '9007199254740994',
+      order_id: orderId,
+      method: 'easypaisa',
+      status: 'pending',
+      amount: '450.00',
+      transaction_reference: null,
+      verified_at: null,
+      created_at: '2026-11-24 10:01:00',
+    },
+    {
+      id: '9007199254740995',
+      order_id: orderId,
+      method: 'cod',
+      status: 'pending',
+      amount: '450.00',
+      transaction_reference: null,
+      verified_at: null,
+      created_at: '2026-11-24 10:02:00',
+    },
+  )
+  mock.state.paymentReceipts.push({
+    id: '9007199254740996',
+    payment_id: '9007199254740994',
+    content_type: 'image/jpeg',
+    size_bytes: '5242880',
+    uploaded_at: '2026-11-24 10:03:00',
+  })
+  mock.state.paymentHistory.push({
+    id: '1',
+    payment_id: '9007199254740994',
+    previous_status: null,
+    new_status: 'pending',
+    transaction_reference: null,
+    note: 'Awaiting payment.',
+    created_at: '2026-11-24 10:01:00',
+  })
+
+  const service = createAdminOrdersService(mock.pool)
+  const order = await service.getOrder(orderId, '1')
+  assert.equal(order.id, orderId)
+  assert.equal(order.itemCount, 2)
+  assert.deepEqual(order.deliveryEstimate, { minimumDays: 2, maximumDays: 5 })
+  assert.equal(order.items[0].quantity, 2)
+  assert.equal(order.payments[0].id, '9007199254740995')
+  assert.equal(order.payments[1].id, '9007199254740994')
+  assert.equal(order.payments[1].receipts[0].id, '9007199254740996')
+  assert.equal(order.payments[1].receipts[0].sizeBytes, 5242880)
+
+  const itemCall = mock.state.calls.find(({ sql }) => sql.includes('FROM order_items'))
+  const receiptCall = mock.state.calls.find(({ sql }) => sql.includes('FROM payment_receipts'))
+  const paymentHistoryCall = mock.state.calls.find(({ sql }) => sql.includes('FROM payment_status_history'))
+  assert.match(itemCall.sql, /order_id IN \(\$1\)/)
+  assert.deepEqual(itemCall.values, [orderId])
+  assert.match(receiptCall.sql, /payment_id IN \(\$1, \$2\)/)
+  assert.deepEqual(receiptCall.values, ['9007199254740995', '9007199254740994'])
+  assert.match(paymentHistoryCall.sql, /payment_id IN \(\$1, \$2\)/)
+  assert.deepEqual(paymentHistoryCall.values, receiptCall.values)
+})
+
+test('admin order rejects unsafe database counts, quantities, delivery days, and receipt sizes', async (t) => {
+  await t.test('order count', async () => {
+    const mock = createAdminPool()
+    mock.state.orderCountResult = '9007199254740992'
+    const service = createAdminOrdersService(mock.pool)
+    await assert.rejects(
+      service.listOrders({ page: 1, limit: 20 }, '1'),
+      { code: 'NUMERIC_PRECISION_LIMIT' },
+    )
+  })
+
+  await t.test('item quantity', async () => {
+    const mock = createAdminPool()
+    mock.state.orders.push(orderFixture('201'))
+    mock.state.orderItems.push({
+      order_id: '201',
+      quantity: '9007199254740992',
+    })
+    const service = createAdminOrdersService(mock.pool)
+    await assert.rejects(
+      service.listOrders({ page: 1, limit: 20 }, '1'),
+      { code: 'NUMERIC_PRECISION_LIMIT' },
+    )
+  })
+
+  await t.test('correlated item count', async () => {
+    const mock = createAdminPool()
+    mock.state.orders.push(orderFixture('205', { item_count: '9007199254740992' }))
+    const service = createAdminOrdersService(mock.pool)
+    await assert.rejects(
+      service.listOrders({ page: 1, limit: 20 }, '1'),
+      { code: 'NUMERIC_PRECISION_LIMIT' },
+    )
+  })
+
+  await t.test('delivery estimate', async () => {
+    const mock = createAdminPool()
+    mock.state.orders.push(orderFixture('202', {
+      estimated_delivery_minimum_days: '9007199254740992',
+    }))
+    const service = createAdminOrdersService(mock.pool)
+    await assert.rejects(
+      service.getOrder('202', '1'),
+      { code: 'NUMERIC_PRECISION_LIMIT' },
+    )
+  })
+
+  await t.test('receipt size', async () => {
+    const mock = createAdminPool()
+    mock.state.orders.push(orderFixture('203'))
+    mock.state.payments.push({
+      id: '301',
+      order_id: '203',
+      method: 'easypaisa',
+      status: 'pending',
+      amount: '450.00',
+    })
+    mock.state.paymentReceipts.push({
+      id: '401',
+      payment_id: '301',
+      content_type: 'image/jpeg',
+      size_bytes: '9007199254740992',
+    })
+    const service = createAdminOrdersService(mock.pool)
+    await assert.rejects(
+      service.getOrder('203', '1'),
+      { code: 'NUMERIC_PRECISION_LIMIT' },
+    )
+  })
+})
+
+test('admin order status, cancellation inventory, wallet verification, notes, and rollback stay transactional', async (t) => {
+  const admin = { id: '1', companyId: '1' }
+
+  await t.test('cancellation restores inventory and records status, adjustment, and audit', async () => {
+    const mock = createAdminPool()
+    mock.state.orders.push(orderFixture('301'))
+    mock.state.orderItems.push({
+      order_id: '301',
+      product_variant_id: '501',
+      quantity: '2',
+      product_name_snapshot: 'The Relaxed Tee',
+      product_sku_snapshot: 'RL-TEE-001',
+      variant_sku_snapshot: 'RL-TEE-OAT-S',
+      size_snapshot: 'S',
+      color_snapshot: 'Oat',
+      unit_price: '100.00',
+      line_total: '200.00',
+    })
+    mock.state.inventory.set('501', 3)
+    const service = createAdminOrdersService(mock.pool)
+    const order = await service.updateStatus('301', 'cancelled', 'Customer request.', admin)
+
+    assert.equal(order.status, 'cancelled')
+    assert.equal(mock.state.inventory.get('501'), 5)
+    assert.deepEqual(mock.state.adjustments[0], ['501', 2, '301', 'Cancelled order RL-301'])
+    assert.equal(mock.state.orderHistory.length, 1)
+    assert.equal(mock.state.orderHistory[0].new_status, 'cancelled')
+    assert.equal(mock.state.audits.length, 1)
+    assert.equal(mock.transactionCalls.commit, 1)
+    assert.equal(mock.transactionCalls.rollback, 0)
+    assert.equal(mock.transactionCalls.release, 1)
+    const lockCall = mock.state.calls.find(({ sql }) => sql.includes('FOR UPDATE OF order_record'))
+    assert.match(lockCall.sql, /order_record\.id = \$1 AND order_record\.company_id = \$2/)
+  })
+
+  await t.test('cancellation rejects unsafe and nonpositive item quantities and rolls back', async (t) => {
+    const invalidQuantities = [
+      ['above safe integer range', '9007199254740992'],
+      ['zero', 0],
+      ['negative', '-1'],
+    ]
+
+    for (const [label, quantity] of invalidQuantities) {
+      await t.test(label, async () => {
+        const mock = createAdminPool()
+        const orderId = '310'
+        const variantId = '510'
+        mock.state.orders.push(orderFixture(orderId))
+        mock.state.orderItems.push({
+          order_id: orderId,
+          product_variant_id: variantId,
+          quantity,
+        })
+        mock.state.inventory.set(variantId, 7)
+        const service = createAdminOrdersService(mock.pool)
+
+        await assert.rejects(
+          service.updateStatus(orderId, 'cancelled', null, admin),
+          { code: 'NUMERIC_PRECISION_LIMIT' },
+        )
+
+        assert.equal(mock.state.orders[0].status, 'pending')
+        assert.equal(mock.state.inventory.get(variantId), 7)
+        assert.equal(mock.state.adjustments.length, 0)
+        assert.equal(mock.state.orderHistory.length, 0)
+        assert.equal(mock.transactionCalls.rollback, 1)
+        assert.equal(mock.transactionCalls.commit, 0)
+        assert.equal(mock.transactionCalls.release, 1)
+        assert.equal(
+          mock.state.calls.some(({ sql }) => sql.includes('UPDATE inventory SET quantity = quantity +')),
+          false,
+        )
+      })
+    }
+  })
+
+  await t.test('wallet orders require verified payment before processing', async () => {
+    const mock = createAdminPool()
+    mock.state.orders.push(orderFixture('302', {
+      status: 'confirmed',
+      payment_method: 'easypaisa',
+      payment_status: 'pending',
+    }))
+    const service = createAdminOrdersService(mock.pool)
+    await assert.rejects(
+      service.updateStatus('302', 'processing', null, admin),
+      { code: 'PAYMENT_VERIFICATION_REQUIRED' },
+    )
+    assert.equal(mock.state.orders[0].status, 'confirmed')
+    assert.equal(mock.transactionCalls.rollback, 1)
+    assert.equal(mock.transactionCalls.release, 1)
+  })
+
+  await t.test('internal notes are audited and audit failures roll back every status write', async () => {
+    const mock = createAdminPool()
+    mock.state.orders.push(orderFixture('303'), orderFixture('304'))
+    mock.state.orderItems.push({
+      order_id: '304',
+      product_variant_id: '504',
+      quantity: '2',
+    })
+    mock.state.inventory.set('504', 3)
+    const service = createAdminOrdersService(mock.pool)
+    const notedOrder = await service.addInternalNote('303', 'Call before delivery.', admin)
+    assert.equal(notedOrder.internalNotes[0].note, 'Call before delivery.')
+    assert.match(mock.state.audits[0].sql, /'order\.internal_note\.added'/)
+    assert.deepEqual(JSON.parse(mock.state.audits[0].values[3]), { length: 21 })
+
+    mock.state.failOrderAudit = true
+    await assert.rejects(
+      service.updateStatus('304', 'cancelled', null, admin),
+      /simulated order audit failure/,
+    )
+    assert.equal(mock.state.orders.find(({ id }) => id === '304').status, 'pending')
+    assert.equal(mock.state.inventory.get('504'), 3)
+    assert.equal(mock.state.adjustments.length, 0)
+    assert.equal(mock.state.orderHistory.length, 0)
+    assert.equal(mock.state.audits.length, 1)
+    assert.equal(mock.transactionCalls.rollback, 1)
+    assert.equal(mock.transactionCalls.release, 2)
   })
 })

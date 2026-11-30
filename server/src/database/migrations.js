@@ -6,6 +6,7 @@ import { getDatabasePool } from '../config/database.js'
 
 const migrationDirectory = fileURLToPath(new URL('../../migrations/', import.meta.url))
 const migrationIdPattern = /^\d+_[a-z0-9_-]+$/i
+const migrationLockKeys = [0x52495645, 0x4c554e45] // ASCII "RIVE" and "LUNE".
 
 async function loadMigrations(directory) {
   const filenames = (await readdir(directory))
@@ -19,7 +20,7 @@ async function loadMigrations(directory) {
     const source = await readFile(filePath)
     const checksum = createHash('sha256').update(source).digest('hex')
     const migration = await import(pathToFileURL(filePath).href)
-    migrations.push({ id: migrationId, checksum, ...migration })
+    migrations.push({ ...migration, id: migrationId, checksum })
   }
 
   return migrations
@@ -29,9 +30,10 @@ function validateMigration(migration) {
   if (
     !migrationIdPattern.test(migration.id) ||
     !/^[a-f0-9]{64}$/i.test(migration.checksum) ||
-    typeof migration.up !== 'function'
+    typeof migration.up !== 'function' ||
+    migration.transactional !== true
   ) {
-    throw new Error('A migration has an invalid ID, checksum, or up function.')
+    throw new Error('A migration must have a valid ID, checksum, up function, and transactional execution.')
   }
 }
 
@@ -42,7 +44,7 @@ export async function runMigrations({
   logger = console,
 } = {}) {
   if (!pool) {
-    throw new Error('MySQL is not configured. Set the MYSQL_* variables in server/.env first.')
+    throw new Error('PostgreSQL is not configured. Set DATABASE_URL in server/.env first.')
   }
 
   const migrations = providedMigrations ?? (await loadMigrations(directory))
@@ -57,18 +59,28 @@ export async function runMigrations({
 
   const connection = await pool.getConnection()
   const appliedMigrations = []
+  let runError
+  let releaseError
+  let transactionStarted = false
 
   try {
+    await connection.beginTransaction()
+    transactionStarted = true
+    await connection.execute(
+      'SELECT pg_advisory_xact_lock($1, $2)',
+      migrationLockKeys,
+    )
+
     await connection.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
       migration_id VARCHAR(128) NOT NULL,
       checksum CHAR(64) NOT NULL,
-      applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (migration_id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
+    )`)
 
     for (const migration of migrations) {
       const [rows] = await connection.execute(
-        'SELECT checksum FROM schema_migrations WHERE migration_id = ?',
+        'SELECT checksum FROM schema_migrations WHERE migration_id = $1',
         [migration.id],
       )
       if (rows.length > 0) {
@@ -81,29 +93,38 @@ export async function runMigrations({
         continue
       }
 
-      let transactionStarted = false
-      try {
-        if (migration.transactional) {
-          await connection.beginTransaction()
-          transactionStarted = true
-        }
-
-        await migration.up(connection)
-        await connection.execute(
-          'INSERT INTO schema_migrations (migration_id, checksum) VALUES (?, ?)',
-          [migration.id, migration.checksum],
-        )
-        if (transactionStarted) await connection.commit()
-        appliedMigrations.push(migration.id)
-        logger.info(`Applied migration ${migration.id}.`)
-      } catch (error) {
-        if (transactionStarted) await connection.rollback()
-        throw error
-      }
+      await migration.up(connection)
+      await connection.execute(
+        'INSERT INTO schema_migrations (migration_id, checksum) VALUES ($1, $2)',
+        [migration.id, migration.checksum],
+      )
+      appliedMigrations.push(migration.id)
     }
+    await connection.commit()
+    transactionStarted = false
+  } catch (error) {
+    runError = error
+    if (transactionStarted) {
+      try {
+        await connection.rollback()
+        transactionStarted = false
+      } catch (rollbackError) {
+        releaseError = rollbackError
+        runError = new AggregateError(
+          [error, rollbackError],
+          'The migration run failed and its transaction could not be rolled back.',
+        )
+      }
+    } else {
+      releaseError = error
+    }
+    throw runError
   } finally {
-    connection.release()
+    connection.release(releaseError)
   }
 
+  for (const migrationId of appliedMigrations) {
+    logger.info(`Applied migration ${migrationId}.`)
+  }
   return appliedMigrations
 }

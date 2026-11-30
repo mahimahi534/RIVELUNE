@@ -9,7 +9,7 @@ function createTransactionalPool({ failAudit = false, settings } = {}) {
     async beginTransaction() {
       calls.push('begin')
     },
-    async execute(sql) {
+    async query(sql) {
       calls.push(sql)
       if (failAudit && sql.includes('INSERT INTO admin_audit_logs')) {
         throw new Error('audit write failed')
@@ -22,6 +22,9 @@ function createTransactionalPool({ failAudit = false, settings } = {}) {
         return [{ insertId: 12, affectedRows: 1 }, []]
       }
       return [{ affectedRows: 1 }, []]
+    },
+    execute(sql, values) {
+      return this.query(sql, values)
     },
     async commit() {
       calls.push('commit')
@@ -36,21 +39,24 @@ function createTransactionalPool({ failAudit = false, settings } = {}) {
   return {
     calls,
     getConnection: async () => connection,
-    async execute(sql) {
+    async query(sql) {
       calls.push(sql)
       if (sql.includes('FROM payment_settings')) return [[settings], []]
       throw new Error(`Unexpected pool query: ${sql}`)
     },
+    execute(sql, values) {
+      return this.query(sql, values)
+    },
   }
 }
 
-const admin = { id: '7' }
+const admin = { id: '7', companyId: '23' }
 const paymentSettings = {
-  easypaisa_enabled: 1,
+  easypaisa_enabled: true,
   easypaisa_account_name: 'Rivelune',
   easypaisa_account_number: '03001234567',
   easypaisa_instructions: 'Use order number as reference.',
-  jazzcash_enabled: 0,
+  jazzcash_enabled: false,
   jazzcash_account_name: null,
   jazzcash_account_number: null,
   jazzcash_instructions: null,
@@ -78,8 +84,11 @@ test('payment settings and their audit entry commit together', async () => {
   const result = await service.updateSettings(walletSettings, admin)
 
   assert.equal(result.easypaisa.enabled, true)
+  assert.equal(result.jazzcash.enabled, false)
   assert.ok(pool.calls.includes('commit'))
-  assert.ok(pool.calls.some((sql) => sql.includes('INSERT INTO admin_audit_logs')))
+  assert.ok(pool.calls.some((sql) => typeof sql === 'string' && sql.includes('INSERT INTO admin_audit_logs')))
+  assert.ok(pool.calls.some((sql) => typeof sql === 'string' && /company_id = \$1 LIMIT 1 FOR UPDATE/.test(sql)))
+  assert.ok(pool.calls.some((sql) => typeof sql === 'string' && /easypaisa_enabled = \$1/.test(sql)))
   assert.ok(pool.calls.indexOf('commit') < pool.calls.indexOf('release'))
   assert.equal(pool.calls.includes('rollback'), false)
 })

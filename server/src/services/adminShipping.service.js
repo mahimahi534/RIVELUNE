@@ -26,13 +26,13 @@ async function writeAudit(database, admin, action, entityType, entityId, details
   await database.execute(
     `INSERT INTO admin_audit_logs
        (admin_user_id, company_id, action, entity_type, entity_id, details)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+     VALUES ($1, $2, $3, $4, $5, $6)`,
     [admin.id, admin.companyId, action, entityType, String(entityId), JSON.stringify(details)],
   )
 }
 
 function duplicateConflict(error, message) {
-  if (error?.code === 'ER_DUP_ENTRY') {
+  if (error?.code === '23505') {
     throw new ApiError(409, 'SHIPPING_CONFIGURATION_CONFLICT', message)
   }
   throw error
@@ -46,13 +46,13 @@ export function createAdminShippingService(pool) {
         `SELECT currency, default_shipping_fee, free_shipping_threshold,
                 cash_on_delivery_enabled, updated_at
          FROM shipping_settings
-         WHERE company_id = ?`,
+         WHERE company_id = $1`,
         [companyId],
       )
       const [zoneRows] = await database.execute(
         `SELECT id, code, name, description, is_active, created_at, updated_at
          FROM shipping_zones
-         WHERE company_id = ?
+         WHERE company_id = $1
          ORDER BY name ASC, id ASC`,
         [companyId],
       )
@@ -62,8 +62,10 @@ export function createAdminShippingService(pool) {
                 rate.free_shipping_threshold, rate.minimum_delivery_days,
                 rate.maximum_delivery_days, rate.is_active
          FROM shipping_rates rate
-         JOIN shipping_zones zone ON zone.id = rate.shipping_zone_id
-         WHERE rate.company_id = ?
+         JOIN shipping_zones zone
+           ON zone.id = rate.shipping_zone_id
+          AND zone.company_id = rate.company_id
+         WHERE rate.company_id = $1
          ORDER BY zone.name ASC, rate.city ASC, rate.area ASC, rate.id ASC`,
         [companyId],
       )
@@ -113,7 +115,7 @@ export function createAdminShippingService(pool) {
     async updateSettings(settings, admin) {
       const database = requirePool(pool)
       const [companyRows] = await database.execute(
-        'SELECT currency FROM companies WHERE id = ? LIMIT 1',
+        'SELECT currency FROM companies WHERE id = $1 LIMIT 1',
         [admin.companyId],
       )
       if (!companyRows[0]) throw new ApiError(404, 'STORE_NOT_FOUND', 'This store could not be found.')
@@ -122,12 +124,12 @@ export function createAdminShippingService(pool) {
           `INSERT INTO shipping_settings
              (company_id, currency, default_shipping_fee, free_shipping_threshold,
               cash_on_delivery_enabled, updated_by_admin_id)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             default_shipping_fee = VALUES(default_shipping_fee),
-             free_shipping_threshold = VALUES(free_shipping_threshold),
-             cash_on_delivery_enabled = VALUES(cash_on_delivery_enabled),
-             updated_by_admin_id = VALUES(updated_by_admin_id)`,
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (company_id) DO UPDATE SET
+           default_shipping_fee = EXCLUDED.default_shipping_fee,
+           free_shipping_threshold = EXCLUDED.free_shipping_threshold,
+           cash_on_delivery_enabled = EXCLUDED.cash_on_delivery_enabled,
+           updated_by_admin_id = EXCLUDED.updated_by_admin_id`,
           [
             admin.companyId,
             companyRows[0].currency,
@@ -159,7 +161,8 @@ export function createAdminShippingService(pool) {
         const result = await withTransaction(database, async (connection) => {
           const [insertResult] = await connection.execute(
             `INSERT INTO shipping_zones (company_id, code, name, description, is_active)
-             VALUES (?, ?, ?, ?, ?)`,
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING id`,
             [admin.companyId, zone.code, zone.name, zone.description ?? null, zone.isActive],
           )
           await writeAudit(
@@ -187,18 +190,20 @@ export function createAdminShippingService(pool) {
         isActive: 'is_active',
       }
       const entries = Object.entries(updates)
-      const assignments = entries.map(([key]) => `${fields[key]} = ?`).join(', ')
+      const assignments = entries
+        .map(([key], index) => `${fields[key]} = $${index + 1}`)
+        .join(', ')
       try {
         await withTransaction(database, async (connection) => {
           const [existingRows] = await connection.execute(
-            'SELECT id FROM shipping_zones WHERE id = ? AND company_id = ? LIMIT 1 FOR UPDATE',
+            'SELECT id FROM shipping_zones WHERE id = $1 AND company_id = $2 LIMIT 1 FOR UPDATE',
             [id, admin.companyId],
           )
           if (!existingRows[0]) {
             throw new ApiError(404, 'SHIPPING_ZONE_NOT_FOUND', 'Shipping zone was not found.')
           }
           await connection.execute(
-            `UPDATE shipping_zones SET ${assignments} WHERE id = ? AND company_id = ?`,
+            `UPDATE shipping_zones SET ${assignments} WHERE id = $${entries.length + 1} AND company_id = $${entries.length + 2}`,
             [...entries.map(([, value]) => value), id, admin.companyId],
           )
           await writeAudit(
@@ -221,7 +226,7 @@ export function createAdminShippingService(pool) {
       try {
         const result = await withTransaction(database, async (connection) => {
           const [zones] = await connection.execute(
-            'SELECT id FROM shipping_zones WHERE id = ? AND company_id = ? LIMIT 1 FOR UPDATE',
+            'SELECT id FROM shipping_zones WHERE id = $1 AND company_id = $2 LIMIT 1 FOR UPDATE',
             [rate.shippingZoneId, admin.companyId],
           )
           if (!zones[0]) {
@@ -231,7 +236,8 @@ export function createAdminShippingService(pool) {
             `INSERT INTO shipping_rates
                (company_id, shipping_zone_id, city, area, shipping_fee, free_shipping_threshold,
                 minimum_delivery_days, maximum_delivery_days, is_active)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING id`,
             [
               admin.companyId,
               rate.shippingZoneId,
@@ -273,7 +279,9 @@ export function createAdminShippingService(pool) {
         isActive: 'is_active',
       }
       const entries = Object.entries(updates)
-      const assignments = entries.map(([key]) => `${fields[key]} = ?`).join(', ')
+      const assignments = entries
+        .map(([key], index) => `${fields[key]} = $${index + 1}`)
+        .join(', ')
       try {
         const next = await withTransaction(database, async (connection) => {
           const [existingRows] = await connection.execute(
@@ -284,7 +292,7 @@ export function createAdminShippingService(pool) {
                     maximum_delivery_days AS maximumDeliveryDays,
                     is_active AS isActive
              FROM shipping_rates
-             WHERE id = ? AND company_id = ?
+             WHERE id = $1 AND company_id = $2
              LIMIT 1
              FOR UPDATE`,
             [id, admin.companyId],
@@ -309,7 +317,7 @@ export function createAdminShippingService(pool) {
           }
           if (updates.shippingZoneId) {
             const [zones] = await connection.execute(
-              'SELECT id FROM shipping_zones WHERE id = ? AND company_id = ? LIMIT 1 FOR UPDATE',
+              'SELECT id FROM shipping_zones WHERE id = $1 AND company_id = $2 LIMIT 1 FOR UPDATE',
               [updates.shippingZoneId, admin.companyId],
             )
             if (!zones[0]) {
@@ -317,7 +325,7 @@ export function createAdminShippingService(pool) {
             }
           }
           await connection.execute(
-            `UPDATE shipping_rates SET ${assignments} WHERE id = ? AND company_id = ?`,
+            `UPDATE shipping_rates SET ${assignments} WHERE id = $${entries.length + 1} AND company_id = $${entries.length + 2}`,
             [...entries.map(([, value]) => value), id, admin.companyId],
           )
           await writeAudit(

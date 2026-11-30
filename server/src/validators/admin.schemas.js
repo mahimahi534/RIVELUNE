@@ -212,6 +212,7 @@ export const adminProductColorUpdateSchema = {
   body: z.object({
     name: z.string().trim().min(1).max(80).optional(),
     colorHex: colorHex.optional(),
+    isActive: z.boolean().optional(),
   }).strict().refine(hasUpdates, 'Provide at least one colour field to update.'),
 }
 

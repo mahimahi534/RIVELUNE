@@ -328,6 +328,27 @@
     color: #e4e3dc;
   }
 
+  :root[data-theme='dark'] .admin-product-option-row,
+  :root[data-theme='dark'] .admin-product-options .admin-image-previews li,
+  :root[data-theme='dark'] .admin-size-chips li {
+    border-color: #3b423b;
+    background: #1d211d;
+    color: #d6d8d1;
+  }
+
+  :root[data-theme='dark'] .admin-product-option-row label,
+  :root[data-theme='dark'] .admin-image-primary-choice {
+    color: #b6b9b1;
+  }
+
+  :root[data-theme='dark'] .admin-product-option-row input:not([type='radio']),
+  :root[data-theme='dark'] .admin-product-options input:not([type='radio']),
+  :root[data-theme='dark'] .admin-product-options select {
+    border-color: #3b423b;
+    background: #1d211d;
+    color: #e4e3dc;
+  }
+
   :root[data-theme='dark'] .admin-sidebar__label,
   :root[data-theme='dark'] .admin-eyebrow,
   :root[data-theme='dark'] .admin-text-link,

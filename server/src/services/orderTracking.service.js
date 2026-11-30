@@ -1,5 +1,30 @@
 import { ApiError } from '../utils/ApiError.js'
 
+function safeDatabaseInteger(value, field, minimum = 0) {
+  let integer
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    integer = BigInt(value)
+  } else if (typeof value === 'bigint') {
+    integer = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    integer = BigInt(value)
+  } else {
+    integer = null
+  }
+  if (
+    integer === null ||
+    integer < BigInt(minimum) ||
+    integer > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new ApiError(
+      500,
+      'NUMERIC_PRECISION_LIMIT',
+      `The ${field} value exceeds the supported numeric range.`,
+    )
+  }
+  return Number(integer)
+}
+
 export function createOrderTrackingService(pool) {
   return {
     async track({ orderNumber, phone }, companyId) {
@@ -7,7 +32,7 @@ export function createOrderTrackingService(pool) {
         throw new ApiError(503, 'DATABASE_UNAVAILABLE', 'Order tracking is temporarily unavailable.')
       }
 
-      const [orderRows] = await pool.execute(
+      const [orderRows] = await pool.query(
         `SELECT order_record.order_number, order_record.status,
                 order_record.currency, order_record.items_subtotal,
                 order_record.discount_total, order_record.shipping_total,
@@ -18,9 +43,9 @@ export function createOrderTrackingService(pool) {
                 payment.status AS payment_status
          FROM orders order_record
          LEFT JOIN payments payment ON payment.order_id = order_record.id
-         WHERE order_record.order_number = ?
-           AND order_record.customer_phone = ?
-           AND order_record.company_id = ?
+         WHERE order_record.order_number = $1
+           AND order_record.customer_phone = $2
+           AND order_record.company_id = $3
          ORDER BY payment.id DESC
          LIMIT 1`,
         [orderNumber, phone, companyId],
@@ -30,29 +55,29 @@ export function createOrderTrackingService(pool) {
         throw new ApiError(404, 'ORDER_NOT_FOUND', 'No order matched those details.')
       }
 
-      const [receiptRows] = await pool.execute(
+      const [receiptRows] = await pool.query(
         `SELECT id
          FROM payment_receipts
-         WHERE payment_id = ?
+         WHERE payment_id = $1
          ORDER BY id DESC
          LIMIT 1`,
         [order.payment_id],
       )
-      const [paymentHistoryRows] = await pool.execute(
+      const [paymentHistoryRows] = await pool.query(
         `SELECT note
          FROM payment_status_history
-         WHERE payment_id = ? AND new_status = 'failed'
+         WHERE payment_id = $1 AND new_status = 'failed'
          ORDER BY created_at DESC, id DESC
          LIMIT 1`,
         [order.payment_id],
       )
-      const [paymentSettingsRows] = await pool.execute(
+      const [paymentSettingsRows] = await pool.query(
         `SELECT easypaisa_enabled, easypaisa_account_name,
                 easypaisa_account_number, easypaisa_instructions,
                 jazzcash_enabled, jazzcash_account_name,
                 jazzcash_account_number, jazzcash_instructions
          FROM payment_settings
-         WHERE company_id = ?`,
+         WHERE company_id = $1`,
         [companyId],
       )
       const walletPrefix = order.method === 'easypaisa'
@@ -70,25 +95,25 @@ export function createOrderTrackingService(pool) {
           }
         : null
 
-      const [historyRows] = await pool.execute(
+      const [historyRows] = await pool.query(
         `SELECT new_status, created_at
          FROM order_status_history
          WHERE order_id = (
            SELECT id FROM orders
-           WHERE order_number = ? AND customer_phone = ? AND company_id = ?
+           WHERE order_number = $1 AND customer_phone = $2 AND company_id = $3
            LIMIT 1
          )
          ORDER BY created_at ASC, id ASC`,
         [orderNumber, phone, companyId],
       )
-      const [itemRows] = await pool.execute(
+      const [itemRows] = await pool.query(
         `SELECT product_name_snapshot, product_sku_snapshot,
                 variant_sku_snapshot, size_snapshot, color_snapshot,
                 quantity, unit_price, line_total
          FROM order_items
          WHERE order_id = (
            SELECT id FROM orders
-           WHERE order_number = ? AND customer_phone = ? AND company_id = ?
+           WHERE order_number = $1 AND customer_phone = $2 AND company_id = $3
            LIMIT 1
          )
          ORDER BY id ASC`,
@@ -117,10 +142,16 @@ export function createOrderTrackingService(pool) {
           : {
               minimumDays: order.estimated_delivery_minimum_days === null
                 ? null
-                : Number(order.estimated_delivery_minimum_days),
+                : safeDatabaseInteger(
+                    order.estimated_delivery_minimum_days,
+                    'minimum delivery days',
+                  ),
               maximumDays: order.estimated_delivery_maximum_days === null
                 ? null
-                : Number(order.estimated_delivery_maximum_days),
+                : safeDatabaseInteger(
+                    order.estimated_delivery_maximum_days,
+                    'maximum delivery days',
+                  ),
             },
         totals: {
           subtotal: order.items_subtotal,
@@ -138,7 +169,7 @@ export function createOrderTrackingService(pool) {
           variantSku: item.variant_sku_snapshot,
           size: item.size_snapshot,
           color: item.color_snapshot,
-          quantity: Number(item.quantity),
+          quantity: safeDatabaseInteger(item.quantity, 'order item quantity', 1),
           unitPrice: item.unit_price,
           lineTotal: item.line_total,
         })),

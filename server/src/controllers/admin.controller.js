@@ -6,7 +6,12 @@ export function createAdminController(pool, imageStorage) {
 
   return {
     async getDashboard(request, response) {
-      response.json({ dashboard: await service.getDashboard(request.companyId) })
+      response.json({
+        dashboard: await service.getDashboard(
+          request.companyId,
+          request.admin.role === 'platform_admin',
+        ),
+      })
     },
 
     async getCloudinaryDiagnostics(_request, response) {

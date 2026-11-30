@@ -1,4 +1,4 @@
-export const transactional = false
+export const transactional = true
 
 const tenantTables = [
   'categories',
@@ -14,13 +14,21 @@ const tenantTables = [
   'customer_enquiries',
 ]
 
+const tenantRelationships = [
+  ['categories', 'parent_category_id', 'categories', 'fk_categories_parent_tenant'],
+  ['products', 'category_id', 'categories', 'fk_products_category_tenant'],
+  ['shipping_rates', 'shipping_zone_id', 'shipping_zones', 'fk_shipping_rates_zone_tenant'],
+  ['orders', 'shipping_zone_id', 'shipping_zones', 'fk_orders_shipping_zone_tenant'],
+  ['product_reviews', 'product_id', 'products', 'fk_product_reviews_product_tenant'],
+]
+
 async function columnExists(connection, tableName, columnName) {
   const [rows] = await connection.execute(
     `SELECT COUNT(*) AS matches
      FROM information_schema.columns
-     WHERE table_schema = DATABASE()
-       AND table_name = ?
-       AND column_name = ?`,
+     WHERE table_schema = current_schema()
+       AND table_name = $1
+       AND column_name = $2`,
     [tableName, columnName],
   )
   return Number(rows[0]?.matches ?? 0) > 0
@@ -29,91 +37,265 @@ async function columnExists(connection, tableName, columnName) {
 async function indexExists(connection, tableName, indexName) {
   const [rows] = await connection.execute(
     `SELECT COUNT(*) AS matches
-     FROM information_schema.statistics
-     WHERE table_schema = DATABASE()
-       AND table_name = ?
-       AND index_name = ?`,
+     FROM pg_indexes
+     WHERE schemaname = current_schema()
+       AND tablename = $1
+       AND indexname = $2`,
     [tableName, indexName],
   )
   return Number(rows[0]?.matches ?? 0) > 0
 }
 
-async function dropIndexIfExists(connection, tableName, indexName) {
-  if (await indexExists(connection, tableName, indexName)) {
-    await connection.query(`ALTER TABLE \`${tableName}\` DROP INDEX \`${indexName}\``)
-  }
-}
-
-async function checkExists(connection, tableName, constraintName) {
+async function constraintExists(connection, tableName, constraintName, constraintType) {
   const [rows] = await connection.execute(
     `SELECT COUNT(*) AS matches
      FROM information_schema.table_constraints
-     WHERE constraint_schema = DATABASE()
-       AND table_name = ?
-       AND constraint_name = ?
-       AND constraint_type = 'CHECK'`,
-    [tableName, constraintName],
+     WHERE constraint_schema = current_schema()
+       AND table_name = $1
+       AND constraint_name = $2
+       AND constraint_type = $3`,
+    [tableName, constraintName, constraintType],
   )
   return Number(rows[0]?.matches ?? 0) > 0
 }
 
-async function foreignKeyExists(connection, tableName, constraintName) {
-  const [rows] = await connection.execute(
-    `SELECT COUNT(*) AS matches
-     FROM information_schema.referential_constraints
-     WHERE constraint_schema = DATABASE()
-       AND table_name = ?
-       AND constraint_name = ?`,
-    [tableName, constraintName],
+async function dropUniqueConstraint(connection, tableName, constraintName) {
+  await connection.query(
+    `ALTER TABLE ${tableName} DROP CONSTRAINT IF EXISTS ${constraintName}`,
   )
-  return Number(rows[0]?.matches ?? 0) > 0
+  await connection.query(`DROP INDEX IF EXISTS ${constraintName}`)
+}
+
+async function assertIdentityColumn(connection, tableName) {
+  const [rows] = await connection.execute(
+    `SELECT is_identity
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = $1
+       AND column_name = 'id'`,
+    [tableName],
+  )
+  if (rows[0]?.is_identity !== 'YES') {
+    throw new Error(
+      `Migration precondition failed: ${tableName}.id must be an identity column before its sequence can be reset.`,
+    )
+  }
+}
+
+async function restartIdentityAfterExistingRows(connection, tableName) {
+  await assertIdentityColumn(connection, tableName)
+  const [rows] = await connection.execute(
+    `SELECT GREATEST(
+       COALESCE(MAX(id), 0),
+       COALESCE((
+         SELECT seq.last_value
+         FROM pg_sequences AS seq
+         JOIN pg_class AS relation ON relation.relname = seq.sequencename
+         JOIN pg_namespace AS namespace ON namespace.nspname = seq.schemaname
+         WHERE relation.oid = pg_get_serial_sequence('${tableName}', 'id')::regclass
+       ), 0)
+     )::text AS current_value
+     FROM ${tableName}`,
+  )
+  const nextValue = BigInt(rows[0]?.current_value ?? '0') + 1n
+  if (nextValue > 9223372036854775807n) {
+    throw new Error(`Cannot safely restart the ${tableName}.id identity sequence beyond BIGINT range.`)
+  }
+  await connection.query(
+    `ALTER TABLE ${tableName} ALTER COLUMN id RESTART WITH ${nextValue}`,
+  )
+}
+
+async function ensureIdentityColumn(connection, tableName) {
+  const [rows] = await connection.execute(
+    `SELECT is_identity
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = $1
+       AND column_name = 'id'`,
+    [tableName],
+  )
+  if (rows[0]?.is_identity !== 'YES') {
+    await connection.query(
+      `ALTER TABLE ${tableName} DROP CONSTRAINT IF EXISTS ${tableName}_id_check`,
+    )
+    await connection.query(`ALTER TABLE ${tableName} ALTER COLUMN id TYPE BIGINT`)
+    await connection.query(`ALTER TABLE ${tableName} ALTER COLUMN id DROP DEFAULT`)
+    await connection.query(
+      `ALTER TABLE ${tableName} ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY`,
+    )
+    await connection.query(
+      `ALTER TABLE ${tableName}
+       ADD CONSTRAINT ${tableName}_id_check CHECK (id >= 0)`,
+    )
+  }
+  await restartIdentityAfterExistingRows(connection, tableName)
 }
 
 async function addTenantColumn(connection, tableName, nullable = false) {
   if (!await columnExists(connection, tableName, 'company_id')) {
     await connection.query(
-      `ALTER TABLE \`${tableName}\` ADD COLUMN company_id BIGINT UNSIGNED NULL`,
+      `ALTER TABLE ${tableName}
+       ADD COLUMN company_id BIGINT CHECK (company_id >= 0)`,
     )
   }
-  await connection.query(`UPDATE \`${tableName}\` SET company_id = 1 WHERE company_id IS NULL`)
+  if (tableName === 'admin_users') {
+    await connection.query(
+      `UPDATE admin_users
+       SET company_id = 1
+       WHERE company_id IS NULL AND role <> 'platform_admin'`,
+    )
+  } else if (tableName === 'admin_audit_logs') {
+    await connection.query(
+      `UPDATE admin_audit_logs AS audit
+       SET company_id = admin.company_id
+       FROM admin_users AS admin
+       WHERE audit.company_id IS NULL
+         AND admin.id = audit.admin_user_id
+         AND admin.role <> 'platform_admin'
+         AND admin.company_id IS NOT NULL`,
+    )
+    await connection.query(
+      `UPDATE admin_audit_logs AS audit
+       SET company_id = 1
+       WHERE audit.company_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM admin_users AS admin
+           WHERE admin.id = audit.admin_user_id
+             AND admin.role = 'platform_admin'
+         )`,
+    )
+  } else {
+    await connection.query(
+      `UPDATE ${tableName} SET company_id = 1 WHERE company_id IS NULL`,
+    )
+  }
   if (!nullable) {
     await connection.query(
-      `ALTER TABLE \`${tableName}\` MODIFY COLUMN company_id BIGINT UNSIGNED NOT NULL`,
+      `ALTER TABLE ${tableName} ALTER COLUMN company_id SET NOT NULL`,
     )
   }
+
   const indexName = `idx_${tableName}_company_id`
   if (!await indexExists(connection, tableName, indexName)) {
     await connection.query(
-      `ALTER TABLE \`${tableName}\` ADD KEY \`${indexName}\` (company_id)`,
+      `CREATE INDEX IF NOT EXISTS ${indexName} ON ${tableName} (company_id)`,
     )
   }
+
   const foreignKeyName = `fk_${tableName}_company`
-  if (!await foreignKeyExists(connection, tableName, foreignKeyName)) {
+  if (!await constraintExists(connection, tableName, foreignKeyName, 'FOREIGN KEY')) {
     await connection.query(
-      `ALTER TABLE \`${tableName}\`
-       ADD CONSTRAINT \`${foreignKeyName}\`
+      `ALTER TABLE ${tableName}
+       ADD CONSTRAINT ${foreignKeyName}
        FOREIGN KEY (company_id) REFERENCES companies (id)
        ON DELETE RESTRICT ON UPDATE CASCADE`,
     )
   }
 }
 
+async function ensureTenantRelationships(connection) {
+  for (const [tableName, indexName] of [
+    ['categories', 'uq_categories_company_id_id'],
+    ['products', 'uq_products_company_id_id'],
+    ['shipping_zones', 'uq_shipping_zones_company_id_id'],
+  ]) {
+    await connection.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS ${indexName}
+       ON ${tableName} (company_id, id)`,
+    )
+  }
+
+  for (const [tableName, columnName, parentTable, constraintName] of tenantRelationships) {
+    const [invalidRows] = await connection.execute(
+      `SELECT child.id
+       FROM ${tableName} AS child
+       WHERE child.${columnName} IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1
+           FROM ${parentTable} AS parent
+           WHERE parent.id = child.${columnName}
+             AND parent.company_id = child.company_id
+         )
+       LIMIT 1`,
+    )
+    if (invalidRows.length > 0) {
+      throw new Error(
+        `Cannot add ${constraintName}: ${tableName} contains a reference to a missing or different-company ${parentTable} record.`,
+      )
+    }
+
+    if (!await constraintExists(connection, tableName, constraintName, 'FOREIGN KEY')) {
+      await connection.query(
+        `ALTER TABLE ${tableName}
+         ADD CONSTRAINT ${constraintName}
+         FOREIGN KEY (company_id, ${columnName})
+         REFERENCES ${parentTable} (company_id, id)
+         ON DELETE NO ACTION ON UPDATE CASCADE
+         DEFERRABLE INITIALLY DEFERRED`,
+      )
+    }
+  }
+}
+
+async function ensureProductColorRelationships(connection) {
+  await connection.query(
+    `CREATE UNIQUE INDEX IF NOT EXISTS uq_product_colors_product_id_id
+     ON product_colors (product_id, id)`,
+  )
+
+  for (const [tableName, constraintName] of [
+    ['product_variants', 'fk_product_variants_product_color'],
+    ['product_images', 'fk_product_images_product_color'],
+  ]) {
+    const [invalidRows] = await connection.execute(
+      `SELECT child.id
+       FROM ${tableName} AS child
+       WHERE child.color_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1
+           FROM product_colors AS color
+           WHERE color.id = child.color_id
+             AND color.product_id = child.product_id
+         )
+       LIMIT 1`,
+    )
+    if (invalidRows.length > 0) {
+      throw new Error(
+        `Cannot add ${constraintName}: ${tableName} contains a colour linked to a different or missing product colour.`,
+      )
+    }
+
+    if (!await constraintExists(connection, tableName, constraintName, 'FOREIGN KEY')) {
+      await connection.query(
+        `ALTER TABLE ${tableName}
+         ADD CONSTRAINT ${constraintName}
+         FOREIGN KEY (product_id, color_id)
+         REFERENCES product_colors (product_id, id)
+         ON DELETE NO ACTION ON UPDATE CASCADE
+         DEFERRABLE INITIALLY DEFERRED`,
+      )
+    }
+  }
+}
+
 export async function up(connection) {
   await connection.query(`CREATE TABLE IF NOT EXISTS companies (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY CHECK (id >= 0),
     company_name VARCHAR(180) NOT NULL,
     store_name VARCHAR(120) NOT NULL,
-    subdomain VARCHAR(63) NOT NULL,
-    custom_domain VARCHAR(253) NULL,
-    custom_domain_token_hash CHAR(64) NULL,
-    custom_domain_requested_at TIMESTAMP NULL DEFAULT NULL,
-    custom_domain_verified_at TIMESTAMP NULL DEFAULT NULL,
+    subdomain CITEXT NOT NULL CHECK (char_length(subdomain) <= 63),
+    custom_domain CITEXT NULL CHECK (char_length(custom_domain) <= 253),
+    custom_domain_token_hash CITEXT NULL CHECK (char_length(custom_domain_token_hash) = 64),
+    custom_domain_requested_at TIMESTAMPTZ NULL DEFAULT NULL,
+    custom_domain_verified_at TIMESTAMPTZ NULL DEFAULT NULL,
     logo_url VARCHAR(2048) NULL,
     favicon_url VARCHAR(2048) NULL,
     tagline VARCHAR(180) NULL,
     primary_color CHAR(7) NOT NULL DEFAULT '#292621',
     secondary_color CHAR(7) NOT NULL DEFAULT '#d6d1c6',
-    theme ENUM('light', 'dark', 'system') NOT NULL DEFAULT 'system',
+    theme CITEXT NOT NULL DEFAULT 'system'
+      CHECK (theme IN ('light', 'dark', 'system')),
     description TEXT NULL,
     contact_email VARCHAR(254) NULL,
     contact_phone VARCHAR(32) NULL,
@@ -122,75 +304,86 @@ export async function up(connection) {
     country VARCHAR(120) NOT NULL DEFAULT 'Pakistan',
     currency CHAR(3) NOT NULL DEFAULT 'PKR',
     timezone VARCHAR(64) NOT NULL DEFAULT 'Asia/Karachi',
-    setup_completed_at TIMESTAMP NULL DEFAULT NULL,
+    setup_completed_at TIMESTAMPTZ NULL DEFAULT NULL,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
-    UNIQUE KEY uq_companies_subdomain (subdomain),
-    UNIQUE KEY uq_companies_custom_domain (custom_domain),
-    KEY idx_companies_active (is_active)
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
+    CONSTRAINT uq_companies_subdomain UNIQUE (subdomain),
+    CONSTRAINT uq_companies_custom_domain UNIQUE (custom_domain)
+  )`)
   await connection.query(
-    `INSERT IGNORE INTO companies
+    `INSERT INTO companies
        (id, company_name, store_name, subdomain, tagline, setup_completed_at)
      VALUES (1, 'RIVELUNE', 'RIVELUNE', 'rivelune',
-       'Style for every side of you.', UTC_TIMESTAMP())`,
+       'Style for every side of you.', CURRENT_TIMESTAMP)
+     ON CONFLICT (id) DO NOTHING`,
   )
+  const [companyRows] = await connection.execute(
+    'SELECT subdomain FROM companies WHERE id = 1',
+  )
+  if (String(companyRows[0]?.subdomain ?? '').toLowerCase() !== 'rivelune') {
+    throw new Error(
+      'Migration precondition failed: company ID 1 must have the RIVELUNE subdomain before tenant backfills.',
+    )
+  }
+  await restartIdentityAfterExistingRows(connection, 'companies')
 
   await addTenantColumn(connection, 'admin_users', true)
   await addTenantColumn(connection, 'admin_audit_logs', true)
   for (const tableName of tenantTables) await addTenantColumn(connection, tableName)
+  await ensureTenantRelationships(connection)
+  await ensureProductColorRelationships(connection)
 
-  const [defaultAdmins] = await connection.execute(
-    'SELECT COUNT(*) AS count FROM admin_users WHERE company_id = 1',
+  await connection.query(
+    `ALTER TABLE admin_users DROP CONSTRAINT IF EXISTS chk_admin_users_role`,
   )
-  if (Number(defaultAdmins[0]?.count ?? 0) > 0) {
-    await connection.query(
-      `ALTER TABLE admin_users
-       MODIFY COLUMN role ENUM('platform_admin', 'owner', 'admin', 'staff')
-       NOT NULL DEFAULT 'staff'`,
-    )
-  } else {
-    await connection.query(
-      `ALTER TABLE admin_users
-       MODIFY COLUMN role ENUM('platform_admin', 'owner', 'admin', 'staff')
-       NOT NULL DEFAULT 'staff'`,
-    )
-  }
+  await connection.query(
+    `ALTER TABLE admin_users ALTER COLUMN role TYPE CITEXT USING role::citext`,
+  )
+  await connection.query(
+    `ALTER TABLE admin_users ALTER COLUMN role SET DEFAULT 'staff'`,
+  )
+  await connection.query(
+    `ALTER TABLE admin_users
+     ADD CONSTRAINT chk_admin_users_role
+     CHECK (role IN ('platform_admin', 'owner', 'admin', 'staff'))`,
+  )
   await connection.query(
     `UPDATE admin_users
      SET company_id = NULL
      WHERE role = 'platform_admin'`,
   )
   await connection.query(
-    `UPDATE admin_audit_logs audit
-     JOIN admin_users admin ON admin.id = audit.admin_user_id
-     SET audit.company_id = admin.company_id
-     WHERE audit.company_id IS NULL`,
+    `UPDATE admin_audit_logs AS audit
+     SET company_id = NULL
+     FROM admin_users AS admin
+     WHERE admin.id = audit.admin_user_id
+       AND admin.role = 'platform_admin'`,
+  )
+  await connection.query(
+    `UPDATE admin_audit_logs AS audit
+     SET company_id = admin.company_id
+     FROM admin_users AS admin
+     WHERE admin.id = audit.admin_user_id
+       AND admin.role <> 'platform_admin'
+       AND audit.company_id IS NULL`,
   )
 
   for (const tableName of ['shipping_settings', 'payment_settings']) {
-    if (await checkExists(connection, tableName, `chk_${tableName}_singleton`)) {
+    const singletonConstraint = `chk_${tableName}_singleton`
+    if (await constraintExists(connection, tableName, singletonConstraint, 'CHECK')) {
       await connection.query(
-        `ALTER TABLE \`${tableName}\` DROP CHECK \`chk_${tableName}_singleton\``,
+        `ALTER TABLE ${tableName} DROP CONSTRAINT ${singletonConstraint}`,
       )
     }
-    if (tableName === 'shipping_settings') {
+    await ensureIdentityColumn(connection, tableName)
+
+    const uniqueIndex = `uq_${tableName}_company`
+    if (!await indexExists(connection, tableName, uniqueIndex)) {
       await connection.query(
-        `ALTER TABLE shipping_settings
-         MODIFY COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT`,
-      )
-    } else {
-      await connection.query(
-        `ALTER TABLE payment_settings
-         MODIFY COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT`,
-      )
-    }
-    if (!await indexExists(connection, tableName, `uq_${tableName}_company`)) {
-      await connection.query(
-        `ALTER TABLE \`${tableName}\`
-         ADD UNIQUE KEY \`uq_${tableName}_company\` (company_id)`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS ${uniqueIndex}
+         ON ${tableName} (company_id)`,
       )
     }
   }
@@ -204,33 +397,41 @@ export async function up(connection) {
     ['product_variants', 'uq_product_variants_sku', 'uq_product_variants_product_sku', 'product_id, sku'],
   ]
   for (const [tableName, oldName, newName, columns] of tenantUniqueIndexes) {
-    await dropIndexIfExists(connection, tableName, oldName)
-    if (!await indexExists(connection, tableName, newName)) {
-      await connection.query(
-        `ALTER TABLE \`${tableName}\` ADD UNIQUE KEY \`${newName}\` (${columns})`,
-      )
-    }
+    await dropUniqueConstraint(connection, tableName, oldName)
+    await connection.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS ${newName}
+       ON ${tableName} (${columns})`,
+    )
   }
 
   await connection.query(`CREATE TABLE IF NOT EXISTS admin_invitations (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-    company_id BIGINT UNSIGNED NOT NULL,
-    email VARCHAR(254) NOT NULL,
+    id BIGINT GENERATED BY DEFAULT AS IDENTITY CHECK (id >= 0),
+    company_id BIGINT NOT NULL CHECK (company_id >= 0),
+    email CITEXT NOT NULL CHECK (char_length(email) <= 254),
     full_name VARCHAR(160) NOT NULL,
-    role ENUM('owner', 'admin', 'staff') NOT NULL,
-    token_hash CHAR(64) NOT NULL,
-    created_by_admin_id BIGINT UNSIGNED NULL,
-    expires_at TIMESTAMP NOT NULL,
-    accepted_at TIMESTAMP NULL DEFAULT NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    role CITEXT NOT NULL CHECK (role IN ('owner', 'admin', 'staff')),
+    token_hash CITEXT NOT NULL CHECK (char_length(token_hash) = 64),
+    created_by_admin_id BIGINT NULL CHECK (created_by_admin_id >= 0),
+    expires_at TIMESTAMPTZ NOT NULL,
+    accepted_at TIMESTAMPTZ NULL DEFAULT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
-    UNIQUE KEY uq_admin_invitations_token (token_hash),
-    KEY idx_admin_invitations_company_email (company_id, email, accepted_at),
+    CONSTRAINT uq_admin_invitations_token UNIQUE (token_hash),
     CONSTRAINT fk_admin_invitations_company
       FOREIGN KEY (company_id) REFERENCES companies (id)
       ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT fk_admin_invitations_creator
       FOREIGN KEY (created_by_admin_id) REFERENCES admin_users (id)
       ON DELETE SET NULL ON UPDATE CASCADE
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
+  )`)
+  await connection.query(
+    'CREATE INDEX IF NOT EXISTS idx_companies_active ON companies (is_active)',
+  )
+  await connection.query(
+    'CREATE INDEX IF NOT EXISTS idx_admin_invitations_company_email ON admin_invitations (company_id, email, accepted_at)',
+  )
+  await connection.query('DROP TRIGGER IF EXISTS trg_companies_updated_at ON companies')
+  await connection.query(`CREATE TRIGGER trg_companies_updated_at
+    BEFORE UPDATE ON companies
+    FOR EACH ROW EXECUTE FUNCTION rivelune_set_updated_at()`)
 }

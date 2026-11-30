@@ -29,11 +29,18 @@ function createPaymentPool({
   status = 'pending',
   orderNumber = 'RL-20261124-ABCDEF0123456789ABCD',
   phone = '+923001234567',
+  companyId = '1',
+  submissionCount = '0',
+  submissionRows = [],
+  settingsRows = [],
+  failHistoryInsert = false,
+  duplicateTransactionReference = false,
 } = {}) {
   const state = {
     payment: {
       id: '8',
       order_id: '5',
+      company_id: companyId,
       order_number: orderNumber,
       customer_name: 'Amina Khan',
       customer_phone: phone,
@@ -47,12 +54,20 @@ function createPaymentPool({
     history: [],
     audits: [],
     nextReceiptId: 20,
+    submissionCount,
+    submissionRows,
+    settingsRows,
+    calls: [],
   }
 
-  async function execute(sql, values = []) {
-    if (sql.includes('WHERE order_record.order_number = ?')) {
+  async function query(sql, values = []) {
+    state.calls.push({ sql, values })
+    if (sql.includes('WHERE order_record.order_number = $1')) {
       const matched = values[0] === state.payment.order_number &&
-        values[1] === state.payment.customer_phone
+        values[1] === state.payment.customer_phone &&
+        String(values[2]) === String(state.payment.company_id)
+      assert.equal(String(values[2]), String(companyId))
+      assert.match(sql, /order_record\.company_id = \$3/)
       return [matched ? [{
         order_id: state.payment.order_id,
         order_number: state.payment.order_number,
@@ -69,6 +84,7 @@ function createPaymentPool({
       ]
     }
     if (sql.startsWith('INSERT INTO payment_receipts')) {
+      assert.match(sql, /VALUES \(\$1, 'private_local', \$2, \$3, \$4, \$5, \$6\)\s+RETURNING id/i)
       const receipt = {
         id: String(state.nextReceiptId++),
         payment_id: String(values[0]),
@@ -83,6 +99,9 @@ function createPaymentPool({
     }
     if (sql.startsWith('UPDATE payments')) {
       if (sql.includes("status = 'pending'")) {
+        if (duplicateTransactionReference) {
+          throw Object.assign(new Error('duplicate transaction reference'), { code: '23505' })
+        }
         state.payment.status = 'pending'
         state.payment.transaction_reference = values[0]
       } else if (sql.includes("status = 'failed'")) {
@@ -96,7 +115,10 @@ function createPaymentPool({
       }
       return [{ affectedRows: 1 }, []]
     }
-    if (sql.startsWith('SELECT payment.id, payment.order_id')) {
+    if (sql.startsWith('SELECT payment.id, payment.order_id') && sql.includes('WHERE payment.id = $1')) {
+      assert.match(sql, /payment\.id = \$1/)
+      assert.match(sql, /order_record\.company_id = \$2/)
+      if (String(values[1]) !== String(state.payment.company_id)) return [[], []]
       return [[{
         id: state.payment.id,
         order_id: state.payment.order_id,
@@ -105,9 +127,13 @@ function createPaymentPool({
       }], []]
     }
     if (sql.startsWith('SELECT payment.id, payment.method')) {
+      assert.match(sql, /payment\.id = \$1/)
+      assert.match(sql, /order_record\.company_id = \$2/)
+      if (String(values[1]) !== String(state.payment.company_id)) return [[], []]
       return [[{ id: state.payment.id, method: state.payment.method, status: state.payment.status }], []]
     }
     if (sql.startsWith('SELECT storage_key, content_type')) {
+      if (String(values[2]) !== String(state.payment.company_id)) return [[], []]
       const receipt = state.receipts.find((item) =>
         item.id === String(values[0]) && item.payment_id === String(values[1]),
       )
@@ -117,6 +143,7 @@ function createPaymentPool({
       }] : [], []]
     }
     if (sql.startsWith('INSERT INTO payment_status_history')) {
+      if (failHistoryInsert) throw new Error('payment history insert failed')
       state.history.push({ sql, values })
       return [{ insertId: state.history.length, affectedRows: 1 }, []]
     }
@@ -124,16 +151,34 @@ function createPaymentPool({
       state.audits.push({ sql, values })
       return [{ insertId: state.audits.length, affectedRows: 1 }, []]
     }
+    if (sql.startsWith('SELECT COUNT(DISTINCT payment.id)')) {
+      assert.match(sql, /payment\.status = \$1/)
+      assert.match(sql, /order_record\.company_id = \$2/)
+      return [[{ total: state.submissionCount }], []]
+    }
+    if (sql.includes('JOIN payment_receipts receipt ON receipt.id')) {
+      assert.match(sql, /payment\.status = \$1/)
+      assert.match(sql, /order_record\.company_id = \$2/)
+      assert.match(sql, /LIMIT \$3 OFFSET \$4/)
+      return [state.submissionRows ?? [], []]
+    }
+    if (sql.startsWith('SELECT easypaisa_enabled')) {
+      assert.match(sql, /company_id = \$1/)
+      assert.equal(String(values[0]), String(state.payment.company_id))
+      return [state.settingsRows, []]
+    }
     throw new Error(`Unexpected payment query: ${sql}`)
   }
 
   return {
     state,
-    execute,
+    query,
+    execute: query,
     async getConnection() {
       let snapshot
       return {
-        execute,
+        query,
+        execute: query,
         async beginTransaction() {
           snapshot = structuredClone(state)
         },
@@ -195,6 +240,132 @@ test('private payment receipt storage verifies image bytes and keeps keys privat
     await storage.delete(saved.storageKey)
     await assert.rejects(storage.read(saved.storageKey), { code: 'PAYMENT_RECEIPT_NOT_FOUND' })
   })
+})
+
+test('payment settings map PostgreSQL booleans without numeric coercion', async () => {
+  const pool = createPaymentPool({
+    settingsRows: [{
+      easypaisa_enabled: true,
+      easypaisa_account_name: 'RIVELUNE',
+      easypaisa_account_number: '03001234567',
+      easypaisa_instructions: 'Use order number.',
+      jazzcash_enabled: false,
+      jazzcash_account_name: null,
+      jazzcash_account_number: null,
+      jazzcash_instructions: null,
+      updated_at: '2026-11-29T00:00:00.000Z',
+    }],
+  })
+  const settings = await createPaymentsService(pool, {}).getSettings('1')
+  assert.equal(settings.easypaisa.enabled, true)
+  assert.equal(settings.jazzcash.enabled, false)
+  assert.deepEqual(pool.state.calls[0].values, ['1'])
+  assert.match(pool.state.calls[0].sql, /company_id = \$1/)
+})
+
+test('payment submission listing validates totals and receipt sizes and binds pagination', async (t) => {
+  const submission = {
+    id: '9007199254740993',
+    order_id: '9007199254740994',
+    order_number: 'RL-20261124-ABCDEF0123456789ABCD',
+    customer_name: 'Amina Khan',
+    customer_phone: '+923001234567',
+    method: 'easypaisa',
+    status: 'pending',
+    amount: '450.00',
+    currency: 'PKR',
+    transaction_reference: 'EP-20261124-884221',
+    created_at: '2026-11-24T00:00:00.000Z',
+    receipt_id: '9007199254740995',
+    content_type: 'image/png',
+    size_bytes: '5242880',
+    uploaded_at: '2026-11-24T00:00:00.000Z',
+  }
+  const query = { status: 'pending', page: 2, limit: 10 }
+
+  await t.test('safe results preserve BIGINT IDs as strings', async () => {
+    const pool = createPaymentPool({ submissionCount: '21', submissionRows: [submission] })
+    const result = await createPaymentsService(pool, {}).listSubmissions(query, '1')
+    assert.equal(result.items[0].id, submission.id)
+    assert.equal(result.items[0].orderId, submission.order_id)
+    assert.equal(result.items[0].receipt.id, submission.receipt_id)
+    assert.equal(result.items[0].receipt.sizeBytes, 5242880)
+    assert.deepEqual(result.pagination, { page: 2, limit: 10, total: 21, totalPages: 3 })
+    const [countCall, pageCall] = pool.state.calls
+    assert.match(countCall.sql, /payment\.status = \$1/)
+    assert.match(countCall.sql, /order_record\.company_id = \$2/)
+    assert.deepEqual(countCall.values, ['pending', '1'])
+    assert.match(pageCall.sql, /payment\.status = \$1/)
+    assert.match(pageCall.sql, /order_record\.company_id = \$2/)
+    assert.match(pageCall.sql, /LIMIT \$3 OFFSET \$4/)
+    assert.deepEqual(pageCall.values, ['pending', '1', 10, 10])
+  })
+
+  await t.test('unsafe submission count is rejected', async () => {
+    const pool = createPaymentPool({ submissionCount: '9007199254740992' })
+    await assert.rejects(
+      createPaymentsService(pool, {}).listSubmissions(query, '1'),
+      { code: 'NUMERIC_PRECISION_LIMIT' },
+    )
+  })
+
+  await t.test('unsafe receipt size is rejected', async () => {
+    const pool = createPaymentPool({
+      submissionCount: '1',
+      submissionRows: [{ ...submission, size_bytes: '9007199254740992' }],
+    })
+    await assert.rejects(
+      createPaymentsService(pool, {}).listSubmissions(query, '1'),
+      { code: 'NUMERIC_PRECISION_LIMIT' },
+    )
+  })
+})
+
+test('receipt database failures roll back and remove saved private files', async (t) => {
+  for (const scenario of [
+    { name: 'transaction reference unique violation', options: { duplicateTransactionReference: true }, expectedCode: 'PAYMENT_REFERENCE_ALREADY_USED' },
+    { name: 'history write failure', options: { failHistoryInsert: true }, expectedCode: undefined },
+  ]) {
+    await t.test(scenario.name, async () => {
+      await withTemporaryStorage(async ({ storage }) => {
+        const pool = createPaymentPool(scenario.options)
+        const deletedKeys = []
+        const receiptStorage = {
+          async save(file) {
+            const result = await storage.save(file)
+            return result
+          },
+          async delete(key) {
+            deletedKeys.push(key)
+            return storage.delete(key)
+          },
+          read: (key) => storage.read(key),
+        }
+        const service = createPaymentsService(pool, receiptStorage)
+        await assert.rejects(
+          service.submitProof({
+            orderNumber: pool.state.payment.order_number,
+            phone: pool.state.payment.customer_phone,
+            transactionReference: 'EP-20261124-884221',
+            file: {
+              buffer: receiptBytes,
+              size: receiptBytes.length,
+              mimetype: 'image/png',
+              originalname: 'receipt.png',
+            },
+          }, '1'),
+          scenario.expectedCode
+            ? { code: scenario.expectedCode }
+            : /payment history insert failed/,
+        )
+        assert.equal(pool.state.receipts.length, 0)
+        assert.equal(pool.state.payment.status, 'pending')
+        assert.equal(pool.state.history.length, 0)
+        assert.equal(deletedKeys.length, 1)
+        await assert.rejects(storage.read(deletedKeys[0]), { code: 'PAYMENT_RECEIPT_NOT_FOUND' })
+      })
+    })
+  }
 })
 
 test('customer receipt endpoint stores one verified proof and rejects duplicates and invalid uploads', async () => {
@@ -275,7 +446,7 @@ test('administrators can approve or reject pending wallet transfers with history
   await withTemporaryStorage(async ({ storage }) => {
     const approvedPool = createPaymentPool()
     const approvedService = createPaymentsService(approvedPool, storage)
-    const admin = { id: '3', role: 'owner' }
+    const admin = { id: '3', role: 'owner', companyId: '1' }
     await approvedService.submitProof({
       orderNumber: approvedPool.state.payment.order_number,
       phone: approvedPool.state.payment.customer_phone,
@@ -286,13 +457,13 @@ test('administrators can approve or reject pending wallet transfers with history
         mimetype: 'image/png',
         originalname: 'receipt.png',
       },
-    })
+    }, '1')
     const approval = await approvedService.approve('8', admin)
     assert.equal(approval.status, 'verified')
     assert.equal(approvedPool.state.payment.verified_by_admin_id, '3')
     assert.equal(approvedPool.state.paymentHistory?.length ?? approvedPool.state.history.length, 2)
     assert.ok(approvedPool.state.audits.some(({ values }) => values.includes('payment.approved')))
-    const receipt = await approvedService.readReceipt('8', approvedPool.state.receipts[0].id)
+    const receipt = await approvedService.readReceipt('8', approvedPool.state.receipts[0].id, '1')
     assert.deepEqual(receipt.data, receiptBytes)
 
     const rejectedPool = createPaymentPool()
@@ -307,7 +478,7 @@ test('administrators can approve or reject pending wallet transfers with history
         mimetype: 'image/png',
         originalname: 'receipt.png',
       },
-    })
+    }, '1')
     const rejection = await rejectedService.reject('8', 'Transaction amount could not be matched.', admin)
     assert.equal(rejection.status, 'failed')
     assert.equal(rejectedPool.state.payment.verified_by_admin_id, '3')

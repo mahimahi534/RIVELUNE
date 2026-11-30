@@ -9,14 +9,18 @@ const origin = 'http://localhost:5173'
 
 function createNewsletterPool({ duplicate = false, fail = false } = {}) {
   const subscriptions = []
+  const calls = []
   const pool = {
     subscriptions,
-    async execute(sql, values) {
+    calls,
+    async query(sql, values) {
+      calls.push({ sql, values })
       if (sql.includes('FROM companies')) return [[{ id: '17' }], []]
       assert.match(sql, /INSERT INTO newsletter_subscribers/)
+      assert.match(sql, /VALUES \(\$1, \$2\)/)
       subscriptions.push(values)
       if (duplicate) {
-        throw Object.assign(new Error('duplicate key'), { code: 'ER_DUP_ENTRY' })
+        throw Object.assign(new Error('duplicate key'), { code: '23505' })
       }
       if (fail) {
         throw Object.assign(new Error('private database details'), { code: 'ECONNREFUSED' })
@@ -30,7 +34,7 @@ function createNewsletterPool({ duplicate = false, fail = false } = {}) {
 async function withServer(pool, callback) {
   const server = createServer(createApp({
     databaseHealthCheck: async () => true,
-    databasePool: pool,
+    databasePool: { ...pool, execute: pool.query },
   }))
   await new Promise((resolve, reject) => {
     server.once('error', reject)
@@ -74,18 +78,24 @@ test('newsletter subscription validation trims and normalizes email addresses', 
 
 test('newsletter service reports duplicates and safely handles database failures', async () => {
   const loggerCalls = []
+  const duplicateCalls = []
   const duplicateService = createNewsletterService({
-    async execute() {
-      throw Object.assign(new Error('duplicate key'), { code: 'ER_DUP_ENTRY' })
+    async query(sql, values) {
+      duplicateCalls.push({ sql, values })
+      throw Object.assign(new Error('duplicate key'), { code: '23505' })
     },
   })
   assert.deepEqual(
     await duplicateService.subscribe('reader@example.test', '17'),
     { alreadySubscribed: true },
   )
+  assert.deepEqual(duplicateCalls, [{
+    sql: 'INSERT INTO newsletter_subscribers (company_id, email) VALUES ($1, $2)',
+    values: ['17', 'reader@example.test'],
+  }])
 
   const failingService = createNewsletterService({
-    async execute() {
+    async query() {
       throw Object.assign(new Error('sensitive database detail'), { code: 'ECONNREFUSED' })
     },
   }, {

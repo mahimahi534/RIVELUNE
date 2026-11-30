@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import AdminMessage from './AdminMessage.jsx'
 import AdminProductImages from './AdminProductImages.jsx'
 import AdminProductVariants from './AdminProductVariants.jsx'
 import { useAdminAuth } from '../../context/useAdminAuth.js'
-import { adminApi } from '../../services/adminApi.js'
+import {
+  adminApi,
+  getAdminImageUploadErrorMessage,
+  uploadAdminImage,
+} from '../../services/adminApi.js'
 
 const emptyForm = {
   name: '',
@@ -54,7 +58,13 @@ function AdminProductEditorPage() {
 function ProductEditor({ id }) {
   const { csrfToken } = useAdminAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const [form, setForm] = useState(emptyForm)
+  const [draftColors, setDraftColors] = useState([])
+  const [draftSizes, setDraftSizes] = useState([])
+  const [draftStock, setDraftStock] = useState({})
+  const [draftImages, setDraftImages] = useState([])
+  const previewUrls = useRef(new Set())
   const [categoriesState, setCategoriesState] = useState({ key: '', categories: [], error: null })
   const [productState, setProductState] = useState({ key: '', product: null, error: null })
   const [saving, setSaving] = useState(false)
@@ -72,6 +82,17 @@ function ProductEditor({ id }) {
   const productLoadError = id && productState.key === requestKey
     ? productState.error
     : null
+
+  useEffect(() => {
+    if (!location.state?.editorNotice) return
+    setMessage(location.state.editorNotice)
+    navigate(location.pathname, { replace: true, state: null })
+  }, [location.pathname, location.state, navigate])
+
+  useEffect(() => () => {
+    for (const previewUrl of previewUrls.current) URL.revokeObjectURL(previewUrl)
+    previewUrls.current.clear()
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -120,6 +141,90 @@ function ProductEditor({ id }) {
     }))
   }
 
+  function selectDraftImages(event) {
+    const files = Array.from(event.currentTarget.files ?? [])
+    event.currentTarget.value = ''
+    const invalidFile = files.find((file) =>
+      !['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
+      file.size > 5 * 1024 * 1024,
+    )
+    if (invalidFile) {
+      setError(
+        invalidFile.size > 5 * 1024 * 1024
+          ? 'Each product image must be 5 MB or smaller.'
+          : 'Select JPEG, PNG, or WebP images.',
+      )
+      return
+    }
+    if (files.length + draftImages.length > 100) {
+      setError('A product can have up to 100 images.')
+      return
+    }
+
+    setError('')
+    setDraftImages((current) => [
+      ...current,
+      ...files.map((file) => {
+        const previewUrl = URL.createObjectURL(file)
+        previewUrls.current.add(previewUrl)
+        return { file, previewUrl, altText: '', colorIndex: '' }
+      }),
+    ])
+  }
+
+  function updateDraftImage(index, field, value) {
+    setDraftImages((current) => current.map((image, imageIndex) =>
+      imageIndex === index ? { ...image, [field]: value } : image,
+    ))
+  }
+
+  function removeDraftImage(index) {
+    const image = draftImages[index]
+    if (image) {
+      URL.revokeObjectURL(image.previewUrl)
+      previewUrls.current.delete(image.previewUrl)
+    }
+    setDraftImages((current) => current.filter((_, imageIndex) => imageIndex !== index))
+  }
+
+  function removeDraftColor(index) {
+    setDraftColors((current) => current.filter((_, colorIndex) => colorIndex !== index))
+    setDraftImages((current) => current.map((image) => ({
+      ...image,
+      colorIndex: image.colorIndex === ''
+        ? ''
+        : Number(image.colorIndex) === index
+          ? ''
+          : Number(image.colorIndex) > index
+            ? String(Number(image.colorIndex) - 1)
+            : image.colorIndex,
+    })))
+    setDraftStock((current) => Object.fromEntries(
+      Object.entries(current).flatMap(([key, quantity]) => {
+        const [colorIndex, sizeIndex] = key.split(':').map(Number)
+        if (colorIndex === index) return []
+        return [[`${colorIndex > index ? colorIndex - 1 : colorIndex}:${sizeIndex}`, quantity]]
+      }),
+    ))
+  }
+
+  function removeDraftSize(index) {
+    setDraftSizes((current) => current.filter((_, sizeIndex) => sizeIndex !== index))
+    setDraftStock((current) => Object.fromEntries(
+      Object.entries(current).flatMap(([key, quantity]) => {
+        const [colorIndex, sizeIndex] = key.split(':').map(Number)
+        if (sizeIndex === index) return []
+        return [[`${colorIndex}:${sizeIndex > index ? sizeIndex - 1 : sizeIndex}`, quantity]]
+      }),
+    ))
+  }
+
+  function updateDraftColor(index, field, value) {
+    setDraftColors((current) => current.map((color, colorIndex) =>
+      colorIndex === index ? { ...color, [field]: value } : color,
+    ))
+  }
+
   async function saveProduct(event) {
     event.preventDefault()
     setError('')
@@ -138,20 +243,124 @@ function ProductEditor({ id }) {
       ),
     }
 
+    let createdProduct = null
     try {
-      const response = id
-        ? await adminApi(`/admin/products/${id}`, { method: 'PATCH', csrfToken, body })
-        : await adminApi('/admin/products', {
-            method: 'POST',
+      if (id) {
+        const { product: updatedProduct } = await adminApi(`/admin/products/${id}`, {
+          method: 'PATCH',
+          csrfToken,
+          body,
+        })
+        setProductState({ key: requestKey, product: updatedProduct, error: null })
+        setForm(formFromProduct(updatedProduct))
+        setMessage('Product details saved.')
+      } else {
+        const colors = draftColors.map((color) => ({
+          name: color.name.trim(),
+          colorHex: color.hex,
+        }))
+        const sizes = draftSizes.map((size) => size.trim()).filter(Boolean)
+        const colorNames = colors.map((color) => color.name.toLowerCase())
+        const sizeNames = sizes.map((size) => size.toLowerCase())
+
+        if (colors.some((color) => !color.name || !/^#[0-9a-fA-F]{6}$/.test(color.colorHex))) {
+          throw new Error('Enter a name and a valid HEX value for every product colour.')
+        }
+        if (new Set(colorNames).size !== colorNames.length) {
+          throw new Error('Each product colour name must be unique.')
+        }
+        if (draftSizes.some((size) => !size.trim())) {
+          throw new Error('Complete or remove every size field before saving.')
+        }
+        if (new Set(sizeNames).size !== sizeNames.length) {
+          throw new Error('Each product size must be unique.')
+        }
+        if (sizes.length > 0 && colors.length === 0) {
+          throw new Error('Add at least one product colour before adding sizes.')
+        }
+        for (const colorIndex of colors.keys()) {
+          for (const [sizeIndex] of sizes.entries()) {
+            const quantity = Number(draftStock[`${colorIndex}:${sizeIndex}`] ?? 0)
+            if (!Number.isInteger(quantity) || quantity < 0 || quantity > 1000000) {
+              throw new Error('Variant stock must be a whole number between 0 and 1,000,000.')
+            }
+          }
+        }
+
+        const { product: newProduct } = await adminApi('/admin/products', {
+          method: 'POST',
+          csrfToken,
+          body: { ...body, status: form.status },
+        })
+        createdProduct = newProduct
+        const savedColors = []
+        for (const color of colors) {
+          const { color: savedColor } = await adminApi(
+            `/admin/products/${newProduct.id}/colors`,
+            { method: 'POST', csrfToken, body: color },
+          )
+          savedColors.push(savedColor)
+        }
+
+        for (const [colorIndex, color] of savedColors.entries()) {
+          for (const [sizeIndex, size] of sizes.entries()) {
+            await adminApi(`/admin/products/${newProduct.id}/variants`, {
+              method: 'POST',
+              csrfToken,
+              body: {
+                sku: `${newProduct.sku}-C${colorIndex + 1}-S${sizeIndex + 1}`,
+                size,
+                colorId: color.id,
+                quantity: Number(draftStock[`${colorIndex}:${sizeIndex}`] ?? 0),
+                lowStockThreshold: 5,
+              },
+            })
+          }
+        }
+
+        const uploadedImages = []
+        for (const image of draftImages) {
+          const { image: savedImage } = await uploadAdminImage(
+            `/admin/products/${newProduct.id}/images/upload`,
+            {
+              file: image.file,
+              altText: image.altText,
+              colorId: image.colorIndex === ''
+                ? undefined
+                : savedColors[Number(image.colorIndex)]?.id,
+              csrfToken,
+            },
+          )
+          uploadedImages.push(savedImage)
+        }
+        if (uploadedImages.length > 0) {
+          await adminApi(`/admin/products/${newProduct.id}/images/order`, {
+            method: 'PATCH',
             csrfToken,
-            body: { ...body, status: form.status },
+            body: {
+              imageIds: uploadedImages.map((image) => image.id),
+              primaryImageId: uploadedImages[0].id,
+            },
           })
-      setProductState({ key: requestKey, product: response.product, error: null })
-      setForm(formFromProduct(response.product))
-      setMessage('Product details saved.')
-      if (!id) navigate(`/admin/products/${response.product.id}/edit`, { replace: true })
+        }
+
+        navigate(`/admin/products/${newProduct.id}/edit`, {
+          replace: true,
+          state: { editorNotice: 'Product, colors, sizes, stock, and selected images were saved.' },
+        })
+      }
     } catch (requestError) {
-      setError(requestError.message)
+      const message = createdProduct
+        ? `Product ${createdProduct.name} was created, but some details may still need saving. ${requestError.code ? getAdminImageUploadErrorMessage(requestError) : requestError.message}`
+        : requestError.message
+      if (createdProduct) {
+        navigate(`/admin/products/${createdProduct.id}/edit`, {
+          replace: true,
+          state: { editorNotice: message },
+        })
+      } else {
+        setError(message)
+      }
     } finally {
       setSaving(false)
     }
@@ -277,6 +486,214 @@ function ProductEditor({ id }) {
           <label>Occasion<input maxLength={160} value={form.attributes.occasion} onChange={(event) => setAttribute('occasion', event.target.value)} /></label>
           <label className="admin-form__wide">Care instructions<textarea rows={2} maxLength={5000} value={form.attributes.careInstructions} onChange={(event) => setAttribute('careInstructions', event.target.value)} /></label>
           <label className="admin-form__wide">Size guide<textarea rows={2} maxLength={5000} value={form.attributes.sizeGuide} onChange={(event) => setAttribute('sizeGuide', event.target.value)} /></label>
+          {!id && (
+            <>
+              <section className="admin-product-options admin-form__wide" aria-labelledby="create-colors-heading">
+                <div className="admin-panel-heading">
+                  <div>
+                    <p className="admin-eyebrow">Product-specific options</p>
+                    <h2 id="create-colors-heading">Colors</h2>
+                  </div>
+                  <button
+                    className="admin-button admin-button--outline"
+                    type="button"
+                    onClick={() => setDraftColors((current) => [...current, { name: '', hex: '#000000' }])}
+                  >
+                    Add Color
+                  </button>
+                </div>
+                {draftColors.length === 0 ? (
+                  <p className="admin-empty-copy">Add colors for this product. They are not shared with other products.</p>
+                ) : draftColors.map((color, index) => (
+                  <div className="admin-product-option-row" key={`color-${index}`}>
+                    <label>
+                      Color name
+                      <input
+                        required
+                        maxLength={80}
+                        value={color.name}
+                        onChange={(event) => updateDraftColor(index, 'name', event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      HEX color
+                      <input
+                        type="text"
+                        required
+                        pattern="#[0-9a-fA-F]{6}"
+                        maxLength={7}
+                        value={color.hex}
+                        onChange={(event) => updateDraftColor(index, 'hex', event.target.value)}
+                      />
+                    </label>
+                    <label>
+                      Choose color
+                      <input
+                        aria-label={`Choose HEX for color ${index + 1}`}
+                        type="color"
+                        value={/^#[0-9a-fA-F]{6}$/.test(color.hex) ? color.hex : '#000000'}
+                        onChange={(event) => updateDraftColor(index, 'hex', event.target.value)}
+                      />
+                    </label>
+                    <button
+                      className="admin-button admin-button--quiet"
+                      type="button"
+                      aria-label={`Remove color ${color.name || index + 1}`}
+                        onClick={() => removeDraftColor(index)}
+                    >
+                      Remove Color
+                    </button>
+                  </div>
+                ))}
+              </section>
+
+              <section className="admin-product-options admin-form__wide" aria-labelledby="create-sizes-heading">
+                <div className="admin-panel-heading">
+                  <div>
+                    <p className="admin-eyebrow">Product-specific options</p>
+                    <h2 id="create-sizes-heading">Sizes</h2>
+                  </div>
+                  <button
+                    className="admin-button admin-button--outline"
+                    type="button"
+                    onClick={() => setDraftSizes((current) => [...current, ''])}
+                    disabled={draftColors.length === 0}
+                  >
+                    Add Size
+                  </button>
+                </div>
+                {draftColors.length === 0 && (
+                  <p className="admin-help">Add at least one color before defining size variants.</p>
+                )}
+                {draftSizes.map((size, index) => (
+                  <div className="admin-product-option-row" key={`size-${index}`}>
+                    <label>
+                      Size (standard or custom)
+                      <input
+                        required
+                        maxLength={50}
+                        value={size}
+                        onChange={(event) => setDraftSizes((current) =>
+                          current.map((item, sizeIndex) =>
+                            sizeIndex === index ? event.target.value : item,
+                          ),
+                        )}
+                      />
+                    </label>
+                    <button
+                      className="admin-button admin-button--quiet"
+                      type="button"
+                      aria-label={`Remove size ${size || index + 1}`}
+                      onClick={() => removeDraftSize(index)}
+                    >
+                      Remove Size
+                    </button>
+                  </div>
+                ))}
+                {draftColors.length > 0 && draftSizes.length > 0 && (
+                  <div className="admin-table-wrap">
+                    <table className="admin-table">
+                      <thead><tr><th>Color</th><th>Size</th><th>Opening stock</th></tr></thead>
+                      <tbody>
+                        {draftColors.flatMap((color, colorIndex) => draftSizes.map((size, sizeIndex) => (
+                          <tr key={`${colorIndex}:${sizeIndex}`}>
+                            <td>{color.name || `Color ${colorIndex + 1}`}</td>
+                            <td>{size || `Size ${sizeIndex + 1}`}</td>
+                            <td>
+                              <input
+                                aria-label={`${color.name || `Color ${colorIndex + 1}`} ${size || `size ${sizeIndex + 1}`} opening stock`}
+                                type="number"
+                                min="0"
+                                max="1000000"
+                                step="1"
+                                value={draftStock[`${colorIndex}:${sizeIndex}`] ?? '0'}
+                                onChange={(event) => setDraftStock((current) => ({
+                                  ...current,
+                                  [`${colorIndex}:${sizeIndex}`]: event.target.value,
+                                }))}
+                              />
+                            </td>
+                          </tr>
+                        )))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              <section className="admin-product-options admin-form__wide" aria-labelledby="create-images-heading">
+                <div className="admin-panel-heading">
+                  <div>
+                    <p className="admin-eyebrow">Product imagery</p>
+                    <h2 id="create-images-heading">Product Images</h2>
+                  </div>
+                </div>
+                <p className="admin-help">Choose JPEG, PNG, or WebP files up to 5 MB each. Images upload to the configured private product-image provider after the product is created.</p>
+                <label>
+                  Upload images from your computer
+                  <input
+                    type="file"
+                    accept="image/jpeg,.jpg,image/png,image/webp"
+                    multiple
+                    disabled={saving}
+                    onChange={selectDraftImages}
+                  />
+                </label>
+                {draftImages.length > 0 && (
+                  <ol className="admin-image-previews" aria-label="Product image previews">
+                    {draftImages.map((image, index) => (
+                      <li key={image.previewUrl}>
+                        <img src={image.previewUrl} alt={`Preview ${index + 1}`} />
+                        <label>
+                          Alternative text
+                          <input
+                            maxLength={255}
+                            value={image.altText}
+                            onChange={(event) => updateDraftImage(index, 'altText', event.target.value)}
+                          />
+                        </label>
+                        {draftColors.length > 0 && (
+                          <label>
+                            Assign to color (optional)
+                            <select
+                              value={image.colorIndex}
+                              onChange={(event) => updateDraftImage(index, 'colorIndex', event.target.value)}
+                            >
+                              <option value="">All colors / general image</option>
+                              {draftColors.map((color, colorIndex) => (
+                                <option key={colorIndex} value={colorIndex}>
+                                  {color.name || `Color ${colorIndex + 1}`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        )}
+                        <label className="admin-image-primary-choice">
+                          <input
+                            type="radio"
+                            name="primary-product-image"
+                            checked={index === 0}
+                            onChange={() => setDraftImages((current) => {
+                              const selected = current[index]
+                              return [selected, ...current.filter((_, imageIndex) => imageIndex !== index)]
+                            })}
+                          />
+                          Primary product image
+                        </label>
+                        <button
+                          className="admin-button admin-button--quiet"
+                          type="button"
+                          onClick={() => removeDraftImage(index)}
+                        >
+                          Remove image
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </section>
+            </>
+          )}
           {error && <p className="admin-inline-error admin-form__wide" role="alert">{error}</p>}
           {message && <p className="admin-success admin-form__wide" role="status">{message}</p>}
           <div className="admin-form__wide">

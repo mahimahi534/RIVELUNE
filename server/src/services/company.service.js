@@ -27,6 +27,31 @@ function hashToken(token) {
   return createHash('sha256').update(token).digest('hex')
 }
 
+function safeDatabaseInteger(value, field) {
+  let integer
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    integer = BigInt(value)
+  } else if (typeof value === 'bigint') {
+    integer = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    integer = BigInt(value)
+  } else {
+    integer = null
+  }
+  if (
+    integer === null ||
+    integer < 0n ||
+    integer > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new ApiError(
+      500,
+      'NUMERIC_PRECISION_LIMIT',
+      `The ${field} value exceeds the supported numeric range.`,
+    )
+  }
+  return Number(integer)
+}
+
 function mapCompany(row) {
   const company = {
     id: String(row.id),
@@ -51,7 +76,9 @@ function mapCompany(row) {
     timezone: row.timezone,
     setupComplete: row.setup_completed_at != null,
     setupCompletedAt: row.setup_completed_at,
-    isActive: Boolean(Number(row.is_active)),
+    isActive: typeof row.is_active === 'boolean'
+      ? row.is_active
+      : Boolean(Number(row.is_active)),
   }
   if (Object.hasOwn(row, 'owner_email')) {
     company.ownerEmail = row.owner_email
@@ -71,18 +98,18 @@ const companySelect = `SELECT id, company_name, store_name, subdomain, custom_do
   FROM companies`
 
 async function createInvitation(connection, { companyId, email, fullName, role, createdBy }) {
-  const [existing] = await connection.execute(
-    'SELECT id FROM admin_users WHERE email = ? LIMIT 1',
+  const [existing] = await connection.query(
+    'SELECT id FROM admin_users WHERE email = $1 LIMIT 1',
     [email],
   )
   if (existing[0]) {
     throw new ApiError(409, 'ADMIN_EMAIL_ALREADY_REGISTERED', 'That email already has an administrator account.')
   }
   const token = randomBytes(32).toString('base64url')
-  await connection.execute(
+  await connection.query(
     `INSERT INTO admin_invitations
        (company_id, email, full_name, role, token_hash, created_by_admin_id, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 7 DAY))`,
+     VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP + INTERVAL '7 days')`,
     [companyId, email, fullName, role, hashToken(token), createdBy],
   )
   return token
@@ -99,8 +126,8 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
   return {
     async getPublicCompany(companyId) {
       const database = requirePool()
-      const [rows] = await database.execute(
-        `${companySelect} WHERE id = ? AND is_active = TRUE LIMIT 1`,
+      const [rows] = await database.query(
+        `${companySelect} WHERE id = $1 AND is_active = TRUE LIMIT 1`,
         [companyId],
       )
       if (!rows[0]) throw new ApiError(404, 'STORE_NOT_FOUND', 'This store could not be found.')
@@ -125,8 +152,8 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
 
     async getCompany(companyId) {
       const database = requirePool()
-      const [rows] = await database.execute(
-        `${companySelect} WHERE id = ? LIMIT 1`,
+      const [rows] = await database.query(
+        `${companySelect} WHERE id = $1 LIMIT 1`,
         [companyId],
       )
       if (!rows[0]) throw new ApiError(404, 'STORE_NOT_FOUND', 'This store could not be found.')
@@ -135,7 +162,7 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
 
     async listCompanies() {
       const database = requirePool()
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT companies.id, companies.company_name, companies.store_name, companies.subdomain,
           companies.custom_domain, companies.custom_domain_verified_at, companies.logo_url,
           companies.favicon_url, companies.tagline, companies.primary_color, companies.secondary_color,
@@ -163,23 +190,23 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
       try {
         await connection.beginTransaction()
         if (Object.hasOwn(updates, 'isActive')) {
-          await connection.execute(
-            'UPDATE companies SET is_active = ? WHERE id = ?',
+          await connection.query(
+            'UPDATE companies SET is_active = $1 WHERE id = $2',
             [updates.isActive, companyId],
           )
         }
         if (updates.planKey || updates.subscriptionStatus) {
           if (updates.planKey) {
-            const [plans] = await connection.execute(
-              'SELECT plan_key FROM subscription_plans WHERE plan_key = ? AND is_active = TRUE LIMIT 1',
+            const [plans] = await connection.query(
+              'SELECT plan_key FROM subscription_plans WHERE plan_key = $1 AND is_active = TRUE LIMIT 1',
               [updates.planKey],
             )
             if (!plans[0]) {
               throw new ApiError(400, 'SUBSCRIPTION_PLAN_INVALID', 'Select an available subscription plan.')
             }
           }
-          const [currentRows] = await connection.execute(
-            'SELECT plan_key, status FROM company_subscriptions WHERE company_id = ? FOR UPDATE',
+          const [currentRows] = await connection.query(
+            'SELECT plan_key, status FROM company_subscriptions WHERE company_id = $1 FOR UPDATE',
             [companyId],
           )
           if (!currentRows[0]) {
@@ -187,19 +214,19 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
           }
           const planKey = updates.planKey ?? currentRows[0].plan_key
           const status = updates.subscriptionStatus ?? currentRows[0].status
-          await connection.execute(
+          await connection.query(
             `UPDATE company_subscriptions
-             SET plan_key = ?, status = ?,
-                 current_period_start = CASE WHEN ? = 'active' AND current_period_start IS NULL
-                   THEN UTC_TIMESTAMP() ELSE current_period_start END
-             WHERE company_id = ?`,
+             SET plan_key = $1, status = $2,
+                 current_period_start = CASE WHEN $3 = 'active' AND current_period_start IS NULL
+                   THEN CURRENT_TIMESTAMP ELSE current_period_start END
+             WHERE company_id = $4`,
             [planKey, status, status, companyId],
           )
         }
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'platform.company.updated', 'company', ?, ?)`,
+           VALUES ($1, $2, 'platform.company.updated', 'company', $3, $4)`,
           [
             admin.id,
             companyId,
@@ -211,7 +238,7 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         return this.getCompany(companyId)
       } catch (error) {
         await connection.rollback()
-        if (error?.code === 'ER_NO_REFERENCED_ROW_2') {
+        if (error?.code === '23503') {
           throw new ApiError(400, 'SUBSCRIPTION_PLAN_INVALID', 'Select an available subscription plan.')
         }
         throw error
@@ -225,10 +252,11 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
       const connection = await database.getConnection()
       try {
         await connection.beginTransaction()
-        const [companyResult] = await connection.execute(
+        const [companyResult] = await connection.query(
           `INSERT INTO companies
              (company_name, store_name, subdomain, contact_email, country, currency, timezone)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id`,
           [
             input.companyName,
             input.storeName,
@@ -241,29 +269,30 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         )
         const companyId = String(companyResult.insertId)
         const passwordHash = await hashPassword(input.password)
-        const [adminResult] = await connection.execute(
+        const [adminResult] = await connection.query(
           `INSERT INTO admin_users
              (company_id, email, password_hash, full_name, role, is_active)
-           VALUES (?, ?, ?, ?, 'owner', TRUE)`,
+           VALUES ($1, $2, $3, $4, 'owner', TRUE)
+           RETURNING id`,
           [companyId, input.ownerEmail, passwordHash, input.ownerName],
         )
-        await connection.execute(
-          'INSERT INTO shipping_settings (company_id, currency) VALUES (?, ?)',
+        await connection.query(
+          'INSERT INTO shipping_settings (company_id, currency) VALUES ($1, $2)',
           [companyId, input.currency],
         )
-        await connection.execute(
-          'INSERT INTO payment_settings (company_id) VALUES (?)',
+        await connection.query(
+          'INSERT INTO payment_settings (company_id) VALUES ($1)',
           [companyId],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO company_subscriptions (company_id, plan_key, status, trial_ends_at)
-           VALUES (?, 'starter', 'trialing', DATE_ADD(UTC_TIMESTAMP(), INTERVAL 14 DAY))`,
+           VALUES ($1, 'starter', 'trialing', CURRENT_TIMESTAMP + INTERVAL '14 days')`,
           [companyId],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'company.registered', 'company', ?, JSON_OBJECT())`,
+           VALUES ($1, $2, 'company.registered', 'company', $3, '{}'::jsonb)`,
           [adminResult.insertId, companyId, companyId],
         )
         await connection.commit()
@@ -278,7 +307,7 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         }
       } catch (error) {
         await connection.rollback()
-        if (error?.code === 'ER_DUP_ENTRY') {
+        if (error?.code === '23505') {
           throw new ApiError(
             409,
             'REGISTRATION_UNAVAILABLE',
@@ -296,10 +325,11 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
       const connection = await database.getConnection()
       try {
         await connection.beginTransaction()
-        const [result] = await connection.execute(
+        const [result] = await connection.query(
           `INSERT INTO companies
              (company_name, store_name, subdomain, contact_email, country, currency, timezone)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id`,
           [
             input.companyName,
             input.storeName,
@@ -311,17 +341,17 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
           ],
         )
         const companyId = String(result.insertId)
-        await connection.execute(
-          'INSERT INTO shipping_settings (company_id, currency) VALUES (?, ?)',
+        await connection.query(
+          'INSERT INTO shipping_settings (company_id, currency) VALUES ($1, $2)',
           [companyId, input.currency],
         )
-        await connection.execute(
-          'INSERT INTO payment_settings (company_id) VALUES (?)',
+        await connection.query(
+          'INSERT INTO payment_settings (company_id) VALUES ($1)',
           [companyId],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO company_subscriptions (company_id, plan_key, status, trial_ends_at)
-           VALUES (?, 'starter', 'trialing', DATE_ADD(UTC_TIMESTAMP(), INTERVAL 14 DAY))`,
+           VALUES ($1, 'starter', 'trialing', CURRENT_TIMESTAMP + INTERVAL '14 days')`,
           [companyId],
         )
         const token = await createInvitation(connection, {
@@ -331,10 +361,10 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
           role: 'owner',
           createdBy: platformAdmin.id,
         })
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'company.created', 'company', ?, ?)`,
+           VALUES ($1, $2, 'company.created', 'company', $3, $4)`,
           [
             platformAdmin.id,
             companyId,
@@ -349,7 +379,7 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         }
       } catch (error) {
         await connection.rollback()
-        if (error?.code === 'ER_DUP_ENTRY') {
+        if (error?.code === '23505') {
           throw new ApiError(409, 'STORE_NAME_UNAVAILABLE', 'That store URL or administrator email is already in use.')
         }
         throw error
@@ -366,12 +396,12 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         throw new ApiError(400, 'EMPTY_COMPANY_UPDATE', 'Provide at least one company setting to update.')
       }
       if (Object.hasOwn(updates, 'currency')) {
-        const [businessRows] = await database.execute(
-          'SELECT (SELECT COUNT(*) FROM products WHERE company_id = ?) AS products, (SELECT COUNT(*) FROM orders WHERE company_id = ?) AS orders',
+        const [businessRows] = await database.query(
+          'SELECT (SELECT COUNT(*) FROM products WHERE company_id = $1) AS products, (SELECT COUNT(*) FROM orders WHERE company_id = $2) AS orders',
           [companyId, companyId],
         )
-        if (Number(businessRows[0]?.products ?? 0) > 0 ||
-          Number(businessRows[0]?.orders ?? 0) > 0) {
+        if (safeDatabaseInteger(businessRows[0]?.products ?? 0, 'product count') > 0 ||
+          safeDatabaseInteger(businessRows[0]?.orders ?? 0, 'order count') > 0) {
           throw new ApiError(
             409,
             'STORE_CURRENCY_LOCKED',
@@ -379,22 +409,24 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
           )
         }
       }
-      const assignments = entries.map(([field]) => `${editableFields[field]} = ?`).join(', ')
+      const assignments = entries
+        .map(([field], index) => `${editableFields[field]} = $${index + 1}`)
+        .join(', ')
       try {
-        await database.execute(
-          `UPDATE companies SET ${assignments} WHERE id = ?`,
+        await database.query(
+          `UPDATE companies SET ${assignments} WHERE id = $${entries.length + 1}`,
           [...entries.map(([, value]) => value), companyId],
         )
       } catch (error) {
-        if (error?.code === 'ER_DUP_ENTRY') {
+        if (error?.code === '23505') {
           throw new ApiError(409, 'STORE_NAME_UNAVAILABLE', 'That store URL is already in use.')
         }
         throw error
       }
-      await database.execute(
+      await database.query(
         `INSERT INTO admin_audit_logs
            (admin_user_id, company_id, action, entity_type, entity_id, details)
-         VALUES (?, ?, 'company.settings.updated', 'company', ?, ?)`,
+         VALUES ($1, $2, 'company.settings.updated', 'company', $3, $4)`,
         [
           admin.id,
           companyId,
@@ -403,8 +435,8 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         ],
       )
       if (Object.hasOwn(updates, 'currency')) {
-        await database.execute(
-          'UPDATE shipping_settings SET currency = ? WHERE company_id = ?',
+        await database.query(
+          'UPDATE shipping_settings SET currency = $1 WHERE company_id = $2',
           [updates.currency, companyId],
         )
       }
@@ -413,9 +445,9 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
 
     async listCompanyAdmins(companyId) {
       const database = requirePool()
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT id, email, full_name, role, is_active, created_at
-         FROM admin_users WHERE company_id = ? ORDER BY role, full_name, id`,
+         FROM admin_users WHERE company_id = $1 ORDER BY role, full_name, id`,
         [companyId],
       )
       return rows.map((row) => ({
@@ -423,7 +455,9 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         email: row.email,
         fullName: row.full_name,
         role: row.role,
-        isActive: Boolean(Number(row.is_active)),
+        isActive: typeof row.is_active === 'boolean'
+          ? row.is_active
+          : Boolean(Number(row.is_active)),
         createdAt: row.created_at,
       }))
     },
@@ -436,9 +470,9 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
       const connection = await database.getConnection()
       try {
         await connection.beginTransaction()
-        const [rows] = await connection.execute(
+        const [rows] = await connection.query(
           `SELECT id, role FROM admin_users
-           WHERE id = ? AND company_id = ? LIMIT 1 FOR UPDATE`,
+           WHERE id = $1 AND company_id = $2 LIMIT 1 FOR UPDATE`,
           [targetAdminId, companyId],
         )
         const target = rows[0]
@@ -448,21 +482,21 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         const setClauses = []
         const values = []
         if (updates.role) {
-          setClauses.push('role = ?')
+          setClauses.push(`role = $${values.length + 1}`)
           values.push(updates.role)
         }
         if (Object.hasOwn(updates, 'isActive')) {
-          setClauses.push('is_active = ?')
+          setClauses.push(`is_active = $${values.length + 1}`)
           values.push(updates.isActive)
         }
-        await connection.execute(
-          `UPDATE admin_users SET ${setClauses.join(', ')} WHERE id = ? AND company_id = ?`,
+        await connection.query(
+          `UPDATE admin_users SET ${setClauses.join(', ')} WHERE id = $${values.length + 1} AND company_id = $${values.length + 2}`,
           [...values, targetAdminId, companyId],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'company.admin.updated', 'admin_user', ?, ?)`,
+           VALUES ($1, $2, 'company.admin.updated', 'admin_user', $3, $4)`,
           [
             actor.id,
             companyId,
@@ -491,14 +525,14 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
           'Add a business name, store name, and contact email before completing setup.',
         )
       }
-      await database.execute(
-        'UPDATE companies SET setup_completed_at = UTC_TIMESTAMP() WHERE id = ?',
+      await database.query(
+        'UPDATE companies SET setup_completed_at = CURRENT_TIMESTAMP WHERE id = $1',
         [companyId],
       )
-      await database.execute(
+      await database.query(
         `INSERT INTO admin_audit_logs
            (admin_user_id, company_id, action, entity_type, entity_id, details)
-         VALUES (?, ?, 'company.setup.completed', 'company', ?, JSON_OBJECT())`,
+         VALUES ($1, $2, 'company.setup.completed', 'company', $3, '{}'::jsonb)`,
         [admin.id, companyId, companyId],
       )
       return this.getCompany(companyId)
@@ -507,18 +541,18 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
     async requestCustomDomain(companyId, customDomain, admin) {
       const database = requirePool()
       const token = randomBytes(24).toString('hex')
-      await database.execute(
+      await database.query(
         `UPDATE companies
-         SET custom_domain = ?, custom_domain_token_hash = ?,
-             custom_domain_requested_at = UTC_TIMESTAMP(),
+         SET custom_domain = $1, custom_domain_token_hash = $2,
+             custom_domain_requested_at = CURRENT_TIMESTAMP,
              custom_domain_verified_at = NULL
-         WHERE id = ?`,
+         WHERE id = $3`,
         [customDomain, hashToken(token), companyId],
       )
-      await database.execute(
+      await database.query(
         `INSERT INTO admin_audit_logs
            (admin_user_id, company_id, action, entity_type, entity_id, details)
-         VALUES (?, ?, 'company.domain.requested', 'company', ?, ?)`,
+         VALUES ($1, $2, 'company.domain.requested', 'company', $3, $4)`,
         [admin.id, companyId, companyId, JSON.stringify({ customDomain })],
       )
       return {
@@ -532,9 +566,9 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
 
     async verifyCustomDomain(companyId, admin) {
       const database = requirePool()
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT custom_domain, custom_domain_token_hash
-         FROM companies WHERE id = ? LIMIT 1`,
+         FROM companies WHERE id = $1 LIMIT 1`,
         [companyId],
       )
       const company = rows[0]
@@ -558,15 +592,15 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
       if (!recordFound) {
         throw new ApiError(409, 'DOMAIN_VERIFICATION_PENDING', 'The verification TXT record does not match.')
       }
-      await database.execute(
-        `UPDATE companies SET custom_domain_verified_at = UTC_TIMESTAMP()
-         WHERE id = ?`,
+      await database.query(
+        `UPDATE companies SET custom_domain_verified_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
         [companyId],
       )
-      await database.execute(
+      await database.query(
         `INSERT INTO admin_audit_logs
            (admin_user_id, company_id, action, entity_type, entity_id, details)
-         VALUES (?, ?, 'company.domain.verified', 'company', ?, JSON_OBJECT())`,
+         VALUES ($1, $2, 'company.domain.verified', 'company', $3, '{}'::jsonb)`,
         [admin.id, companyId, companyId],
       )
       return { domain: company.custom_domain, verified: true }
@@ -584,10 +618,10 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
           role: input.role,
           createdBy: admin.id,
         })
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'admin.invitation.created', 'company', ?, ?)`,
+           VALUES ($1, $2, 'admin.invitation.created', 'company', $3, $4)`,
           [admin.id, companyId, companyId, JSON.stringify({ email: input.email, role: input.role })],
         )
         await connection.commit()
@@ -605,11 +639,11 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
       const connection = await database.getConnection()
       try {
         await connection.beginTransaction()
-        const [rows] = await connection.execute(
+        const [rows] = await connection.query(
           `SELECT id, company_id, email, full_name, role
            FROM admin_invitations
-           WHERE token_hash = ? AND accepted_at IS NULL
-             AND expires_at > UTC_TIMESTAMP()
+           WHERE token_hash = $1 AND accepted_at IS NULL
+             AND expires_at > CURRENT_TIMESTAMP
            LIMIT 1 FOR UPDATE`,
           [hashToken(token)],
         )
@@ -618,10 +652,11 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
           throw new ApiError(400, 'INVITATION_INVALID', 'This administrator invitation is invalid or expired.')
         }
         const passwordHash = await hashPassword(password)
-        const [result] = await connection.execute(
+        const [result] = await connection.query(
           `INSERT INTO admin_users
              (company_id, email, password_hash, full_name, role, is_active)
-           VALUES (?, ?, ?, ?, ?, TRUE)`,
+           VALUES ($1, $2, $3, $4, $5, TRUE)
+           RETURNING id`,
           [
             invitation.company_id,
             invitation.email,
@@ -630,21 +665,21 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
             invitation.role,
           ],
         )
-        await connection.execute(
-          'UPDATE admin_invitations SET accepted_at = UTC_TIMESTAMP() WHERE id = ?',
+        await connection.query(
+          'UPDATE admin_invitations SET accepted_at = CURRENT_TIMESTAMP WHERE id = $1',
           [invitation.id],
         )
-        await connection.execute(
+        await connection.query(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'admin.invitation.accepted', 'admin_user', ?, JSON_OBJECT())`,
+           VALUES ($1, $2, 'admin.invitation.accepted', 'admin_user', $3, '{}'::jsonb)`,
           [result.insertId, invitation.company_id, String(result.insertId)],
         )
         await connection.commit()
         return { email: invitation.email, accepted: true }
       } catch (error) {
         await connection.rollback()
-        if (error?.code === 'ER_DUP_ENTRY') {
+        if (error?.code === '23505') {
           throw new ApiError(409, 'ADMIN_EMAIL_ALREADY_REGISTERED', 'This email already has an administrator account.')
         }
         throw error

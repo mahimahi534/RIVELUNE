@@ -17,38 +17,80 @@ function requirePool(pool) {
   return pool
 }
 
-function createProductFilters(filters) {
+function safeDatabaseInteger(value, field, { minimum = 0 } = {}) {
+  let integer
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    integer = value
+  } else if (typeof value === 'bigint') {
+    integer = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    integer = BigInt(value)
+  } else {
+    integer = null
+  }
+  if (
+    integer === null ||
+    integer < BigInt(minimum) ||
+    integer < BigInt(Number.MIN_SAFE_INTEGER) ||
+    integer > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new ApiError(
+      500,
+      'NUMERIC_PRECISION_LIMIT',
+      `The ${field} value exceeds the supported numeric range.`,
+    )
+  }
+  return typeof integer === 'number' ? integer : Number(integer)
+}
+
+function safeBoolean(value) {
+  if (value === null || value === undefined) return false
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (normalized === '1' || normalized === 'true' || normalized === 't') return true
+    if (normalized === '0' || normalized === 'false' || normalized === 'f') return false
+  }
+  throw new ApiError(500, 'INVALID_DATABASE_BOOLEAN', 'The database returned an invalid boolean value.')
+}
+
+function createProductFilters(filters, companyId) {
   const conditions = [
+    'p.company_id = $1',
     "p.status = 'active'",
     '(p.category_id IS NULL OR EXISTS (SELECT 1 FROM categories visible_category WHERE visible_category.id = p.category_id AND visible_category.company_id = p.company_id AND visible_category.is_active = TRUE))',
   ]
-  const values = []
+  const values = [companyId]
 
   if (filters.search !== undefined) {
+    const searchIndex = values.length + 1
     conditions.push(
-      '(LOCATE(LOWER(?), LOWER(p.name)) > 0 OR LOCATE(LOWER(?), LOWER(p.sku)) > 0)',
+      `(STRPOS(LOWER(p.name), LOWER($${searchIndex})) > 0 OR STRPOS(LOWER(p.sku), LOWER($${searchIndex + 1})) > 0)`,
     )
     values.push(filters.search, filters.search)
   }
 
   if (filters.category !== undefined) {
+    const categoryIndex = values.length + 1
     conditions.push(
-      'EXISTS (SELECT 1 FROM categories filter_category WHERE filter_category.id = p.category_id AND filter_category.company_id = p.company_id AND filter_category.slug = ? AND filter_category.is_active = TRUE)',
+      `EXISTS (SELECT 1 FROM categories filter_category WHERE filter_category.id = p.category_id AND filter_category.company_id = p.company_id AND filter_category.slug = $${categoryIndex} AND filter_category.is_active = TRUE)`,
     )
     values.push(filters.category)
   }
 
   if (filters.minPrice !== undefined) {
-    conditions.push('COALESCE(p.sale_price, p.price) >= ?')
+    conditions.push(`COALESCE(p.sale_price, p.price) >= $${values.length + 1}`)
     values.push(filters.minPrice)
   }
 
   if (filters.maxPrice !== undefined) {
-    conditions.push('COALESCE(p.sale_price, p.price) <= ?')
+    conditions.push(`COALESCE(p.sale_price, p.price) <= $${values.length + 1}`)
     values.push(filters.maxPrice)
   }
 
   if (filters.size !== undefined) {
+    const sizeIndex = values.length + 1
     conditions.push(
       `EXISTS (
         SELECT 1
@@ -56,7 +98,7 @@ function createProductFilters(filters) {
         JOIN inventory size_inventory ON size_inventory.variant_id = size_variant.id
         WHERE size_variant.product_id = p.id
           AND size_variant.is_active = TRUE
-          AND size_variant.size_label = ?
+          AND size_variant.size_label = $${sizeIndex}
           AND size_inventory.quantity > 0
       )`,
     )
@@ -64,6 +106,7 @@ function createProductFilters(filters) {
   }
 
   if (filters.color !== undefined) {
+    const colorIndex = values.length + 1
     conditions.push(
       `EXISTS (
         SELECT 1
@@ -71,7 +114,7 @@ function createProductFilters(filters) {
         JOIN inventory color_inventory ON color_inventory.variant_id = color_variant.id
         WHERE color_variant.product_id = p.id
           AND color_variant.is_active = TRUE
-          AND color_variant.color_name = ?
+          AND color_variant.color_name = $${colorIndex}
           AND color_inventory.quantity > 0
       )`,
     )
@@ -142,7 +185,7 @@ export async function listCategories(pool, companyId) {
        AND p.status = 'active'
        AND p.company_id = c.company_id
      WHERE c.is_active = TRUE
-       AND c.company_id = ?
+       AND c.company_id = $1
      GROUP BY c.id, c.name, c.slug, c.description
      ORDER BY c.name ASC, c.id ASC`,
     [companyId],
@@ -153,15 +196,13 @@ export async function listCategories(pool, companyId) {
     name: row.name,
     slug: row.slug,
     description: row.description,
-    productCount: Number(row.product_count),
+    productCount: safeDatabaseInteger(row.product_count, 'category product count'),
   }))
 }
 
 export async function listProducts(pool, filters, companyId) {
   const database = requirePool(pool)
-  const { conditions, values } = createProductFilters(filters)
-  conditions.unshift('p.company_id = ?')
-  values.unshift(companyId)
+  const { conditions, values } = createProductFilters(filters, companyId)
   const whereClause = conditions.join('\n       AND ')
   const [countRows] = await database.execute(
     `SELECT COUNT(*) AS total
@@ -204,14 +245,14 @@ export async function listProducts(pool, filters, companyId) {
        AND c.is_active = TRUE
      WHERE ${whereClause}
      ORDER BY ${sortExpressions[filters.sort]}
-     LIMIT ? OFFSET ?`,
+     LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
     [...values, filters.limit, offset],
   )
 
-  const total = Number(countRows[0]?.total ?? 0)
+  const total = safeDatabaseInteger(countRows[0]?.total ?? 0, 'product count')
   return {
     items: rows.map((row) => {
-      const totalStock = Number(row.total_stock)
+      const totalStock = safeDatabaseInteger(row.total_stock ?? 0, 'product stock total')
       return {
         id: String(row.id),
         name: row.name,
@@ -270,9 +311,9 @@ export async function getProductBySlug(pool, slug, companyId) {
        AND c.company_id = p.company_id
        AND c.is_active = TRUE
      WHERE p.status = 'active'
-       AND p.company_id = ?
+       AND p.company_id = $1
        AND (p.category_id IS NULL OR c.id IS NOT NULL)
-       AND p.slug = ?
+       AND p.slug = $2
      LIMIT 1`,
     [companyId, slug],
   )
@@ -287,7 +328,7 @@ export async function getProductBySlug(pool, slug, companyId) {
     `SELECT id, image_url, alt_text, sort_order, is_primary, color_id, color_name,
             color_sort_order, is_color_primary
      FROM product_images
-     WHERE product_id = ?
+     WHERE product_id = $1
      ORDER BY is_primary DESC, sort_order ASC, id ASC`,
     [productId],
   )
@@ -303,9 +344,12 @@ export async function getProductBySlug(pool, slug, companyId) {
        COALESCE(inventory.low_stock_threshold, 5) AS low_stock_threshold
      FROM product_variants variant
      LEFT JOIN product_colors color ON color.id = variant.color_id
+       AND color.product_id = variant.product_id
+       AND color.is_active = TRUE
      LEFT JOIN inventory ON inventory.variant_id = variant.id
-     WHERE variant.product_id = ?
+     WHERE variant.product_id = $1
        AND variant.is_active = TRUE
+       AND (variant.color_id IS NULL OR color.id IS NOT NULL)
      ORDER BY variant.id ASC`,
     [productId],
   )
@@ -314,17 +358,22 @@ export async function getProductBySlug(pool, slug, companyId) {
             COALESCE(SUM(inventory.quantity), 0) AS stock
      FROM product_colors color
      LEFT JOIN product_variants variant
-       ON variant.color_id = color.id AND variant.is_active = TRUE
+       ON variant.color_id = color.id
+      AND variant.product_id = color.product_id
+      AND variant.is_active = TRUE
      LEFT JOIN inventory ON inventory.variant_id = variant.id
-     WHERE color.product_id = ? AND color.is_active = TRUE
+     WHERE color.product_id = $1 AND color.is_active = TRUE
      GROUP BY color.id
      ORDER BY color.sort_order ASC, color.id ASC`,
     [productId],
   )
 
   const variants = variantRows.map((row) => {
-    const stock = Number(row.stock)
-    const lowStockThreshold = Number(row.low_stock_threshold)
+    const stock = safeDatabaseInteger(row.stock ?? 0, 'variant stock')
+    const lowStockThreshold = safeDatabaseInteger(
+      row.low_stock_threshold ?? 5,
+      'variant low-stock threshold',
+    )
     return {
       id: String(row.id),
       variantId: String(row.id),
@@ -348,9 +397,9 @@ export async function getProductBySlug(pool, slug, companyId) {
       id: String(color.id),
       name: color.name,
       hex: color.color_hex,
-      sortOrder: Number(color.sort_order),
-      stock: Number(color.stock ?? 0),
-      available: Number(color.stock ?? 0) > 0,
+      sortOrder: safeDatabaseInteger(color.sort_order, 'product colour sort order'),
+      stock: safeDatabaseInteger(color.stock ?? 0, 'product colour stock total'),
+      available: safeDatabaseInteger(color.stock ?? 0, 'product colour stock total') > 0,
     })),
   ]
 
@@ -387,10 +436,13 @@ export async function getProductBySlug(pool, slug, companyId) {
       altText: image.alt_text,
       colorId: image.color_id == null ? null : String(image.color_id),
       colorName: image.color_name,
-      colorSortOrder: Number(image.color_sort_order ?? image.sort_order),
-      isColorPrimary: Boolean(Number(image.is_color_primary)),
-      sortOrder: image.sort_order,
-      isPrimary: Boolean(Number(image.is_primary)),
+      colorSortOrder: safeDatabaseInteger(
+        image.color_sort_order ?? image.sort_order,
+        'image colour sort order',
+      ),
+      isColorPrimary: safeBoolean(image.is_color_primary),
+      sortOrder: safeDatabaseInteger(image.sort_order, 'image sort order'),
+      isPrimary: safeBoolean(image.is_primary),
     })),
     sizes: availableSizes,
     colors: availableColors,

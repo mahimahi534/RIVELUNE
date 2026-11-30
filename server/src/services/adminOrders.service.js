@@ -7,6 +7,31 @@ function requirePool(pool) {
   return pool
 }
 
+function safeDatabaseInteger(value, field, minimum = 0) {
+  let integer
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    integer = BigInt(value)
+  } else if (typeof value === 'bigint') {
+    integer = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    integer = BigInt(value)
+  } else {
+    integer = null
+  }
+  if (
+    integer === null ||
+    integer < BigInt(minimum) ||
+    integer > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new ApiError(
+      500,
+      'NUMERIC_PRECISION_LIMIT',
+      `The ${field} value exceeds the supported numeric range.`,
+    )
+  }
+  return Number(integer)
+}
+
 function mapOrder(row, items = []) {
   const minimumDeliveryDays = row.estimated_delivery_minimum_days ?? null
   const maximumDeliveryDays = row.estimated_delivery_maximum_days ?? null
@@ -32,14 +57,18 @@ function mapOrder(row, items = []) {
       shipping: row.shipping_total,
       total: row.grand_total,
     },
-    itemCount: Number(row.item_count ?? items.length),
+    itemCount: safeDatabaseInteger(row.item_count ?? items.length, 'order item count'),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     deliveryEstimate: minimumDeliveryDays === null && maximumDeliveryDays === null
       ? null
       : {
-          minimumDays: minimumDeliveryDays === null ? null : Number(minimumDeliveryDays),
-          maximumDays: maximumDeliveryDays === null ? null : Number(maximumDeliveryDays),
+          minimumDays: minimumDeliveryDays === null
+            ? null
+            : safeDatabaseInteger(minimumDeliveryDays, 'minimum delivery days'),
+          maximumDays: maximumDeliveryDays === null
+            ? null
+            : safeDatabaseInteger(maximumDeliveryDays, 'maximum delivery days'),
         },
     items,
   }
@@ -47,7 +76,7 @@ function mapOrder(row, items = []) {
 
 async function loadItems(database, orderIds) {
   if (orderIds.length === 0) return new Map()
-  const placeholders = orderIds.map(() => '?').join(', ')
+  const placeholders = orderIds.map((_, index) => `$${index + 1}`).join(', ')
   const [rows] = await database.execute(
     `SELECT order_id, product_name_snapshot, product_sku_snapshot,
             variant_sku_snapshot, size_snapshot, color_snapshot,
@@ -66,7 +95,7 @@ async function loadItems(database, orderIds) {
       size: row.size_snapshot,
       color: row.color_snapshot,
       unitPrice: row.unit_price,
-      quantity: Number(row.quantity),
+      quantity: safeDatabaseInteger(row.quantity, 'order item quantity', 1),
       lineTotal: row.line_total,
     })
   }
@@ -75,7 +104,7 @@ async function loadItems(database, orderIds) {
 
 async function loadPaymentDetails(database, paymentRows, paymentIds) {
   if (paymentIds.length === 0) return []
-  const placeholders = paymentIds.map(() => '?').join(', ')
+  const placeholders = paymentIds.map((_, index) => `$${index + 1}`).join(', ')
   const [receiptRows] = await database.execute(
     `SELECT id, payment_id, content_type, size_bytes, uploaded_at
      FROM payment_receipts
@@ -107,7 +136,7 @@ async function loadPaymentDetails(database, paymentRows, paymentIds) {
       .map((receipt) => ({
         id: String(receipt.id),
         contentType: receipt.content_type,
-        sizeBytes: Number(receipt.size_bytes),
+        sizeBytes: safeDatabaseInteger(receipt.size_bytes, 'receipt file size'),
         uploadedAt: receipt.uploaded_at,
       })),
     history: historyRows
@@ -127,17 +156,17 @@ export function createAdminOrdersService(pool) {
   return {
     async listOrders({ status, paymentStatus, search, page, limit }, companyId) {
       const database = requirePool(pool)
-      const filters = ['order_record.company_id = ?']
+      const filters = ['order_record.company_id = $1']
       const values = [companyId]
       if (status) {
-        filters.push('order_record.status = ?')
+        filters.push(`order_record.status = $${values.length + 1}`)
         values.push(status)
       }
       if (paymentStatus) {
         filters.push(`EXISTS (
           SELECT 1 FROM payments payment_filter
           WHERE payment_filter.order_id = order_record.id
-            AND payment_filter.status = ?
+            AND payment_filter.status = $${values.length + 1}
         )`)
         values.push(paymentStatus)
       }
@@ -148,7 +177,10 @@ export function createAdminOrdersService(pool) {
           : digits.length >= 10 && digits.startsWith('92')
             ? `+${digits}`
             : search
-        filters.push('(order_record.order_number LIKE ? OR order_record.customer_phone LIKE ? OR order_record.customer_phone LIKE ?)')
+        const searchStart = values.length + 1
+        filters.push(`(order_record.order_number ILIKE $${searchStart} OR
+          order_record.customer_phone ILIKE $${searchStart + 1} OR
+          order_record.customer_phone ILIKE $${searchStart + 2})`)
         values.push(`%${search}%`, `%${search}%`, `%${normalizedPhone}%`)
       }
       const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : ''
@@ -181,11 +213,11 @@ export function createAdminOrdersService(pool) {
          FROM orders order_record
          ${where}
          ORDER BY order_record.created_at DESC, order_record.id DESC
-         LIMIT ? OFFSET ?`,
+         LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
         [...values, limit, offset],
       )
       const itemsByOrder = await loadItems(database, rows.map((row) => row.id))
-      const total = Number(countRows[0]?.total ?? 0)
+      const total = safeDatabaseInteger(countRows[0]?.total ?? 0, 'order count')
       return {
         items: rows.map((row) => mapOrder(row, itemsByOrder.get(String(row.id)) ?? [])),
         pagination: {
@@ -219,7 +251,7 @@ export function createAdminOrdersService(pool) {
                  WHERE payment.order_id = order_record.id
                  ORDER BY payment.id DESC LIMIT 1) AS payment_status
          FROM orders order_record
-         WHERE order_record.id = ? AND order_record.company_id = ?
+         WHERE order_record.id = $1 AND order_record.company_id = $2
          LIMIT 1`,
         [id, companyId],
       )
@@ -229,7 +261,7 @@ export function createAdminOrdersService(pool) {
                 history.created_at, admin.full_name AS changed_by
          FROM order_status_history history
          LEFT JOIN admin_users admin ON admin.id = history.changed_by_admin_id
-         WHERE history.order_id = ?
+         WHERE history.order_id = $1
          ORDER BY history.created_at ASC, history.id ASC`,
         [id],
       )
@@ -238,7 +270,7 @@ export function createAdminOrdersService(pool) {
         `SELECT note.note, note.created_at, admin.full_name AS author
          FROM order_internal_notes note
          LEFT JOIN admin_users admin ON admin.id = note.admin_user_id
-         WHERE note.order_id = ?
+         WHERE note.order_id = $1
          ORDER BY note.created_at ASC, note.id ASC`,
         [id],
       )
@@ -248,7 +280,7 @@ export function createAdminOrdersService(pool) {
                 payment.created_at, verifier.full_name AS verified_by
          FROM payments payment
          LEFT JOIN admin_users verifier ON verifier.id = payment.verified_by_admin_id
-         WHERE payment.order_id = ?
+         WHERE payment.order_id = $1
          ORDER BY payment.id DESC`,
         [id],
       )
@@ -285,10 +317,10 @@ export function createAdminOrdersService(pool) {
                   payment.method AS payment_method, payment.status AS payment_status
            FROM orders order_record
            LEFT JOIN payments payment ON payment.order_id = order_record.id
-           WHERE order_record.id = ? AND order_record.company_id = ?
+           WHERE order_record.id = $1 AND order_record.company_id = $2
            ORDER BY payment.id DESC
            LIMIT 1
-           FOR UPDATE`,
+           FOR UPDATE OF order_record`,
           [id, admin.companyId],
         )
         const order = rows[0]
@@ -325,15 +357,16 @@ export function createAdminOrdersService(pool) {
           const [items] = await connection.execute(
             `SELECT product_variant_id, quantity
              FROM order_items
-             WHERE order_id = ?
+             WHERE order_id = $1
              FOR UPDATE`,
             [id],
           )
           for (const item of items) {
+            const quantity = safeDatabaseInteger(item.quantity, 'order item quantity', 1)
             if (item.product_variant_id === null) continue
             const [inventoryResult] = await connection.execute(
-              'UPDATE inventory SET quantity = quantity + ? WHERE variant_id = ?',
-              [item.quantity, item.product_variant_id],
+              'UPDATE inventory SET quantity = quantity + $1 WHERE variant_id = $2',
+              [quantity, item.product_variant_id],
             )
             if (inventoryResult.affectedRows !== 1) {
               throw new ApiError(
@@ -345,10 +378,10 @@ export function createAdminOrdersService(pool) {
             await connection.execute(
               `INSERT INTO inventory_adjustments
                  (variant_id, quantity_delta, reason, reference_type, reference_id, notes)
-               VALUES (?, ?, 'release', 'order', ?, ?)`,
+               VALUES ($1, $2, 'release', 'order', $3, $4)`,
               [
                 item.product_variant_id,
-                item.quantity,
+                quantity,
                 id,
                 `Cancelled order ${order.order_number}`,
               ],
@@ -357,13 +390,13 @@ export function createAdminOrdersService(pool) {
         }
 
         await connection.execute(
-          'UPDATE orders SET status = ? WHERE id = ? AND company_id = ?',
+          'UPDATE orders SET status = $1 WHERE id = $2 AND company_id = $3',
           [nextStatus, id, admin.companyId],
         )
         await connection.execute(
           `INSERT INTO order_status_history
              (order_id, changed_by_admin_id, previous_status, new_status, note)
-           VALUES (?, ?, ?, ?, ?)`,
+           VALUES ($1, $2, $3, $4, $5)`,
           [
             id,
             admin.id,
@@ -375,7 +408,7 @@ export function createAdminOrdersService(pool) {
         await connection.execute(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'order.status.updated', 'order', ?, ?)`,
+           VALUES ($1, $2, 'order.status.updated', 'order', $3, $4)`,
           [
             admin.id,
             admin.companyId,
@@ -399,18 +432,18 @@ export function createAdminOrdersService(pool) {
       try {
         await connection.beginTransaction()
         const [orders] = await connection.execute(
-          'SELECT id FROM orders WHERE id = ? AND company_id = ? LIMIT 1 FOR UPDATE',
+          'SELECT id FROM orders WHERE id = $1 AND company_id = $2 LIMIT 1 FOR UPDATE',
           [id, admin.companyId],
         )
         if (!orders[0]) throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order was not found.')
         await connection.execute(
-          'INSERT INTO order_internal_notes (order_id, admin_user_id, note) VALUES (?, ?, ?)',
+          'INSERT INTO order_internal_notes (order_id, admin_user_id, note) VALUES ($1, $2, $3)',
           [id, admin.id, note],
         )
         await connection.execute(
           `INSERT INTO admin_audit_logs
              (admin_user_id, company_id, action, entity_type, entity_id, details)
-           VALUES (?, ?, 'order.internal_note.added', 'order', ?, ?)`,
+           VALUES ($1, $2, 'order.internal_note.added', 'order', $3, $4)`,
           [admin.id, admin.companyId, String(id), JSON.stringify({ length: note.length })],
         )
         await connection.commit()

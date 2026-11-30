@@ -117,6 +117,7 @@ function ProductDetail({ product }) {
   const [activeImage, setActiveImage] = useState(0)
   const [cartFeedback, setCartFeedback] = useState('')
   const { addToCart, recordRecentlyViewed } = useShopping()
+  const store = useStore()
 
   const selectedVariant = getSelectedVariant(product, selectedColor, selectedSize)
   const colorVariants = getColorVariants(product, selectedColor)

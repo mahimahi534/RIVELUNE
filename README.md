@@ -5,7 +5,7 @@
 ## Project status
 
 Phases 1–16 establish the storefront, browser-persisted shopping preview,
-MySQL-backed catalogue, protected admin dashboard, optional Cloudinary product
+PostgreSQL-backed catalogue, protected admin dashboard, optional Cloudinary product
 image uploads, guest checkout, manual wallet payments, shipping configuration,
 order management, and persistent light/dark themes. When published products
 are available, homepage highlights and Complete the Look use live catalogue
@@ -76,7 +76,7 @@ hosting responsibilities.
 ### Dependencies and baseline checks
 
 Declared runtime dependencies are React and React DOM (`19.3.1`). The separate
-server package uses Express, `mysql2`, dotenv, Zod, bcryptjs, Helmet, CORS,
+server package uses Express, `pg`, dotenv, Zod, bcryptjs, Helmet, CORS,
 express-rate-limit, Cloudinary, Multer, and `file-type`. Development
 dependencies include Vite (`8.3.8` installed),
 the React Vite plugin, the Babel React Compiler setup, React type declarations,
@@ -84,8 +84,9 @@ and Oxlint. The installed environment is Node `22.17.0` and npm `10.9.2`.
 
 React, Vite, Tailwind CSS, React Router, and lint tooling are available. The
 Express API is configured with environment validation, CORS allowlisting,
-Helmet, JSON limits, and rate limiting. MySQL was verified during Phase 8; the
-approved Phase 10 migration adds the `admin_sessions` table. Phase 11 adds
+Helmet, JSON limits, and rate limiting. PostgreSQL is the current persistence
+backend; live Neon connectivity has not yet been verified. The Phase 10
+migration adds the `admin_sessions` table. Phase 11 adds
 Cloudinary uploads, optional until server credentials are configured, and
 accepts only Cloudinary image references scoped to the same product. Phase 12 adds guest COD
 orders and privacy-safe tracking. The development seed's three products remain
@@ -105,7 +106,7 @@ Baseline checks passed:
 - **Backend:** Add a separate `server/` Node/Express application exposing
   versioned REST endpoints. Organize it by configuration, middleware, routes,
   request validation, business services, and database access.
-- **Database:** Use MySQL migrations for schema changes and parameterized
+- **Database:** Use PostgreSQL migrations for schema changes and parameterized
   queries through a connection pool. Keep product variants and inventory,
   orders and order items, payments and private payment proofs, and order
   status history as separate persisted records. Recheck price, discounts,
@@ -136,12 +137,12 @@ Baseline checks passed:
    recommendations, and localStorage persistence for this browser preview.
 6. **Backend and APIs — complete:** add the separate Express app, health
    endpoint, validation middleware, security settings, and API error handling.
-7. **MySQL — complete:** add a reusable pool, checksummed migrations, initial
+7. **PostgreSQL — complete:** add a reusable pool, checksummed migrations, initial
     relational schema, and development seed data.
 8. **Product catalogue API — complete:** serve active categories and products
-    from MySQL with validated filters, sorting, pagination, and variant stock.
+    from PostgreSQL with validated filters, sorting, pagination, and variant stock.
 9. **Frontend catalogue integration — complete:** connect catalogues and
-    product details to MySQL-backed API data while retaining local shopping
+    product details to PostgreSQL-backed API data while retaining local shopping
     features and explicitly labeled legacy demo items.
 10. **Admin — initial product management complete:** add protected
    authentication, product/category management, image references, variants,
@@ -172,7 +173,7 @@ Baseline checks passed:
   be purchasable; there is no cart, checkout, or backend in this phase.
 - The original newsletter preview was later replaced with a working,
   company-scoped subscription form. Addresses are normalized and stored in
-  MySQL; no confirmation email is sent.
+  PostgreSQL; no confirmation email is sent.
 - Added brand page metadata and a RIVELUNE favicon.
 
 ### Phase 4 changes
@@ -251,68 +252,58 @@ configuring a production deployment.
 
 ### Phase 7 changes
 
-- Added a validated, lazy `mysql2/promise` connection pool. MySQL settings are
-  read only from `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and
-  `MYSQL_DATABASE`; partial configurations fail fast, while a fully absent
-  database configuration lets the API start and report the database as
-  unavailable.
+- Added a validated, lazy PostgreSQL connection pool using the official `pg`
+  driver. `DATABASE_URL` is validated as a PostgreSQL URL; an absent setting
+  lets the API start and report the database as unavailable.
 - Extended `GET /api/health` to report only `available` or `unavailable`.
   An unavailable database returns HTTP 503 with a degraded status; credentials
   and connection details are not returned. Connection logs include only a
   safe error code.
-- Added a checksum-tracked migration runner and an initial InnoDB schema for
+- Added a checksum-tracked migration runner and an initial PostgreSQL schema for
   admins, catalog, variants and inventory, orders and payment metadata, coupons,
   shipping, reviews, restock requests, enquiries, status history, and audit
   logs. Money uses `DECIMAL`; stock uses integer columns.
-- MySQL DDL implicitly commits, so the initial schema migration is idempotent
-  (`CREATE TABLE IF NOT EXISTS`) rather than falsely promising rollback. The
-  migration runner supports transactions for migrations that can use them;
-  development seeding runs transactionally.
-- Added a separate, manually invoked development seed. It refuses to run when
-  `NODE_ENV=production`, creates draft sample products, and uses no-op/ignore
-  inserts so it does not overwrite existing records. No default admin is
-  created; bcryptjs hashing helpers are available for later admin
-  authentication.
+- The migration runner executes migrations transactionally with a PostgreSQL
+  advisory lock and SHA-256 checksum verification. Failed migrations roll back;
+  development seeding also runs transactionally.
+- Added a separate, manually invoked development seed. It runs only when
+  `NODE_ENV=development`, creates 12 draft sample clothing products with
+  product-specific colors, sizes, variants, and stock, and uses no-op/ignore
+  inserts so it does not overwrite existing records. It does not assign
+  placeholder images; upload real product images through the admin editor.
+  No default admin is created; bcryptjs hashing helpers are available for
+  later admin authentication.
 - Tests use mocked database connections and include health responses for both
   database states, configuration validation, connection failure handling,
   migration tracking/checksums, schema statement generation, seed safeguards,
   and password hashing.
 
-#### MySQL setup, migrations, and seed
+#### PostgreSQL setup, migrations, and seed
 
-Install and start a local MySQL 8.0+ service first. Then, from PowerShell,
-connect with a local MySQL administrator account (the `-p` option prompts
-without putting its password in the command):
-
-```powershell
-mysql -u root -p
-```
-
-In the MySQL prompt, create a development database and a restricted local user,
-replacing the SQL password placeholder with a private local value:
-
-```sql
-CREATE DATABASE rivelune_dev CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER 'rivelune_dev'@'localhost' IDENTIFIED BY 'REPLACE_WITH_A_LOCAL_PASSWORD';
-GRANT ALL PRIVILEGES ON rivelune_dev.* TO 'rivelune_dev'@'localhost';
-```
-
-Then configure the server without committing credentials:
+Create or select a PostgreSQL database for development, then configure its
+connection URL in the ignored `server/.env` file. Start from the example
+without committing real credentials:
 
 ```powershell
 cd server
 Copy-Item .env.example .env
 ```
 
-Edit `server/.env` with the local MySQL username/password and database name.
-The `.env` file is ignored by Git. Run migrations only after confirming the
-configured database is the intended development database:
+Set `DATABASE_URL` to the PostgreSQL connection URL for that development
+database. The `.env` file is ignored by Git. Run migrations only after
+confirming the configured database is the intended development database:
 
 ```powershell
+npm run db:check
 npm run db:migrate
 npm run db:seed:dev
 npm run dev
 ```
+
+For a Neon connectivity check from the repository root, run
+`npm --prefix server run db:check`. It reads `server/.env`, refuses non-Neon
+PostgreSQL URLs, and executes only `SELECT 1`; it does not migrate or modify
+database data.
 
 After migrations `008` and `009` are applied, new businesses can register at
 `/register`. Configure `STOREFRONT_ROOT_DOMAIN` on the API and
@@ -324,13 +315,13 @@ a current backup and explicit approval.
 
 The seed command is optional and is never run by server startup. Run backend
 tests with `npm test`; run the frontend checks from the project root. With no
-MySQL configuration, the live health endpoint correctly returns HTTP 503 with
-`database.status` set to `unavailable`. Configure the five `MYSQL_*` variables
-in the ignored `server/.env` file to connect to MySQL.
+`DATABASE_URL`, the health endpoint returns HTTP 503 with `database.status` set
+to `unavailable`. The application does not connect to a database unless a
+PostgreSQL URL is configured.
 
 ### Phase 8 — Product catalogue API
 
-The API reads published catalogue data from MySQL. At the end of Phase 8, the
+The API reads published catalogue data from PostgreSQL. At the end of Phase 8, the
 React storefront still used its local demo data; Phase 9 connects the customer
 catalogue and product details without changing the established design.
 
@@ -414,10 +405,10 @@ Listing and detail queries use prepared values; sort choices come from a fixed
 allowlist. Validation failures return 400, an unpublished or unknown product
 returns a safe 404, and a missing database pool returns a sanitized 503.
 
-During live validation, MySQL was reachable, the category endpoint returned
-the two seeded categories, and listing/filter queries returned valid empty
-pages because the three development sample products are drafts. No database
-rows were changed or promoted to active during this check.
+Earlier endpoint validation returned the two seeded categories and empty
+listing/filter pages because the development sample products are drafts. That
+pre-conversion result does not verify connectivity to the current PostgreSQL
+backend or to Neon. No live Neon connection is claimed.
 
 ### Phase 9 — Frontend catalogue integration
 
@@ -482,7 +473,7 @@ The backend exposes these protected routes:
   `GET /api/admin/inventory`
 
 Admin sessions use random opaque tokens in HttpOnly, SameSite=Lax cookies;
-only token hashes are persisted in MySQL. State-changing requests require a
+only token hashes are persisted in PostgreSQL. State-changing requests require a
 CSRF token and an allowed browser origin. Local development uses the Vite
 same-origin `/api` proxy; keep the exact local origins in
 `server/.env`'s `FRONTEND_ORIGINS` setting. Production cookies are Secure.
@@ -504,8 +495,7 @@ if an administrator already exists, and creates no default credentials:
 npm --prefix server run admin:create-first
 ```
 
-For local development, set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`,
-`MYSQL_PASSWORD`, and `MYSQL_DATABASE` in the ignored `server/.env`. The
+For local development, set `DATABASE_URL` in the ignored `server/.env`. The
 frontend only needs the public `VITE_API_BASE_URL=/api` value (the root
 `.env.example` already documents it). Never put database credentials in the
 frontend environment file.
@@ -530,7 +520,7 @@ selection. Replacing an image uploads its replacement before removing the old
 database reference and Cloudinary asset. Only one image is the product-wide default, independent of
 the primary image selected for each colour. The API checks the file signature
 in addition to the submitted MIME type, uses generated Cloudinary IDs under
-`rivelune/products/<product-id>/`, stores image metadata in MySQL, and rejects
+`rivelune/products/<product-id>/`, stores image metadata in PostgreSQL, and rejects
 arbitrary or cross-product image URLs.
 
 To enable uploads:
@@ -561,7 +551,7 @@ To enable uploads:
    product, and use **Product images** to upload files.
 
 If Cloudinary variables are absent, uploads and Cloudinary image references
-are unavailable. Removing an image removes its MySQL record and attempts to
+are unavailable. Removing an image removes its PostgreSQL record and attempts to
 delete its Cloudinary asset; if that cleanup fails, the API reports the failure
 so an administrator can investigate. Automated tests use mocked provider
 responses. A live upload is still required to verify the configured account
@@ -584,7 +574,7 @@ published products are returned or the catalogue API is unavailable.
 
 The storefront provides `/checkout`, `/order-confirmation`, and `/track-order`.
 Checkout requires no customer account and supports cash on delivery. The server
-prices active variants from MySQL, validates stock and coupon eligibility,
+prices active variants from PostgreSQL, validates stock and coupon eligibility,
 calculates shipping from `shipping_rates` or `shipping_settings`, and records
 order items, pending payment, initial status history, coupon redemption, and
 inventory adjustments in one transaction. Inventory rows are locked and
@@ -639,7 +629,7 @@ npm --prefix server run db:migrate
 The migration `005_payment_order_management` creates the wallet payment
 settings, payment decision history, private order notes, and delivery-estimate
 snapshot columns. It does not modify earlier migrations. Migration execution
-requires the existing MySQL configuration in `server/.env`.
+requires a PostgreSQL connection configured by `DATABASE_URL` in `server/.env`.
 
 Before enabling wallet methods, sign in with an authorized admin account and
 enter the business account name, account number, and customer instructions in
@@ -663,7 +653,7 @@ Manual verification checklist:
    cancellation stock restoration, and printable order details.
 
 The automated backend suite uses mocks and temporary test directories; it does
-not verify connectivity to a production MySQL database or real Easypaisa/
+not verify connectivity to a production PostgreSQL database or real Easypaisa/
 JazzCash accounts. Live payment verification remains a manual business
 operation.
 
@@ -735,8 +725,8 @@ Backend:
 - `TRUST_PROXY`: Trusted reverse-proxy hops. Use `0` for direct serving; set
   only to the number configured by the reverse proxy.
 - `RATE_LIMIT_WINDOW_MS` and `RATE_LIMIT_MAX`: API throttling.
-- `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and
-  `MYSQL_DATABASE`: Production MySQL connection.
+- `DATABASE_URL`: PostgreSQL connection URL. Set the Neon pooled connection
+  string as a secret in Render; keep it out of frontend configuration and Git.
 - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and
   `CLOUDINARY_API_SECRET`: Optional but required for product uploads.
 - `PRIVATE_PAYMENT_RECEIPT_DIR`: Required in production; use an absolute,
@@ -744,8 +734,9 @@ Backend:
 
 #### Database setup
 
-Use a dedicated production MySQL database and least-privilege application
-credentials. Run migrations without the development seed:
+Use a dedicated Neon PostgreSQL database and least-privilege application
+credentials. Set the pooled `DATABASE_URL` on Render, then run migrations only
+after reviewing the migration plan and confirming the target database:
 
 ```powershell
 npm --prefix server run db:migrate
@@ -781,7 +772,7 @@ Recommended production arrangement:
 
 - Static frontend hosting or CDN for the Vite `dist/` directory.
 - A Node process or container for `server/`.
-- Managed private MySQL 8.0+ reachable only by the API.
+- Managed Neon PostgreSQL reachable only by the API.
 - HTTPS termination at the frontend/API reverse proxy or CDN.
 - Cloudinary for public product images.
 - A persistent private volume or restricted object-based private storage for

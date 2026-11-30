@@ -35,11 +35,41 @@ function requirePool(pool) {
   return pool
 }
 
+function safeDatabaseInteger(value, field) {
+  let integer
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    return value
+  }
+  if (typeof value === 'bigint') {
+    integer = value
+  } else if (typeof value === 'string' && /^-?\d+$/.test(value)) {
+    integer = BigInt(value)
+  } else {
+    integer = null
+  }
+  if (
+    integer === null ||
+    integer < BigInt(Number.MIN_SAFE_INTEGER) ||
+    integer > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new ApiError(
+      500,
+      'NUMERIC_PRECISION_LIMIT',
+      `The ${field} value exceeds the supported numeric range.`,
+    )
+  }
+  return Number(integer)
+}
+
+function safeIntegerSum(left, right, field) {
+  return safeDatabaseInteger(left + right, field)
+}
+
 function translateDatabaseError(error) {
-  if (error?.code === 'ER_DUP_ENTRY') {
+  if (error?.code === '23505') {
     return new ApiError(409, 'DUPLICATE_VALUE', 'A product, category, image order, or variant with that value already exists.')
   }
-  if (error?.code === 'ER_NO_REFERENCED_ROW_2') {
+  if (error?.code === '23503') {
     return new ApiError(400, 'RELATED_RECORD_NOT_FOUND', 'A referenced category or product does not exist.')
   }
   return error
@@ -80,7 +110,7 @@ function publicProduct(row) {
     images: row.images ?? [],
     colors: row.colors ?? [],
     variants: row.variants ?? [],
-    stock: Number(row.total_stock ?? 0),
+    stock: safeDatabaseInteger(row.total_stock ?? 0, 'product stock total'),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -90,7 +120,7 @@ async function writeAudit(connection, admin, action, entityType, entityId, detai
   await connection.execute(
     `INSERT INTO admin_audit_logs
        (admin_user_id, company_id, action, entity_type, entity_id, details)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+     VALUES ($1, $2, $3, $4, $5, $6)`,
     [
       admin.id,
       admin.companyId,
@@ -125,9 +155,10 @@ async function getProductRow(connection, id, companyId, lock = false) {
             p.created_at, p.updated_at, category.name AS category_name,
             category.slug AS category_slug
      FROM products p
-     LEFT JOIN categories category ON category.id = p.category_id
-     WHERE p.id = ? AND p.company_id = ?
-     LIMIT 1${lock ? ' FOR UPDATE' : ''}`,
+     LEFT JOIN categories category
+       ON category.id = p.category_id AND category.company_id = p.company_id
+     WHERE p.id = $1 AND p.company_id = $2
+     LIMIT 1${lock ? ' FOR UPDATE OF p' : ''}`,
     [id, companyId],
   )
   if (rows.length === 0) throw new ApiError(404, 'PRODUCT_NOT_FOUND', 'Product was not found.')
@@ -140,9 +171,11 @@ async function getCategoryRow(connection, id, companyId, lock = false) {
             category.parent_category_id, category.is_active, category.created_at,
             category.updated_at, parent.name AS parent_name
      FROM categories category
-     LEFT JOIN categories parent ON parent.id = category.parent_category_id
-     WHERE category.id = ? AND category.company_id = ?
-     LIMIT 1${lock ? ' FOR UPDATE' : ''}`,
+     LEFT JOIN categories parent
+       ON parent.id = category.parent_category_id
+      AND parent.company_id = category.company_id
+     WHERE category.id = $1 AND category.company_id = $2
+     LIMIT 1${lock ? ' FOR UPDATE OF category' : ''}`,
     [id, companyId],
   )
   if (rows.length === 0) throw new ApiError(404, 'CATEGORY_NOT_FOUND', 'Category was not found.')
@@ -163,15 +196,18 @@ async function getCategoryRow(connection, id, companyId, lock = false) {
 }
 
 async function getProductDetails(connection, product, lock = false) {
-  const lockClause = lock ? ' FOR UPDATE' : ''
+  const imageLockClause = lock ? ' FOR UPDATE' : ''
+  const variantLockClause = lock ? ' FOR UPDATE OF variant' : ''
   const [colorRows] = await connection.execute(
     `SELECT color.id, color.name, color.color_hex, color.sort_order, color.is_active,
             COALESCE(SUM(inventory.quantity), 0) AS stock
      FROM product_colors color
      LEFT JOIN product_variants variant
-       ON variant.color_id = color.id AND variant.is_active = TRUE
+       ON variant.color_id = color.id
+       AND variant.product_id = color.product_id
+       AND variant.is_active = TRUE
      LEFT JOIN inventory ON inventory.variant_id = variant.id
-     WHERE color.product_id = ?
+     WHERE color.product_id = $1
      GROUP BY color.id
      ORDER BY color.sort_order ASC, color.id ASC`,
     [product.id],
@@ -181,8 +217,8 @@ async function getProductDetails(connection, product, lock = false) {
             color_sort_order, is_color_primary, storage_provider,
             storage_public_id, image_format, file_size_bytes, image_width, image_height
      FROM product_images
-     WHERE product_id = ?
-     ORDER BY sort_order ASC, id ASC${lockClause}`,
+     WHERE product_id = $1
+     ORDER BY sort_order ASC, id ASC${imageLockClause}`,
     [product.id],
   )
   const [variantRows] = await connection.execute(
@@ -192,17 +228,18 @@ async function getProductDetails(connection, product, lock = false) {
             variant.is_active, inventory.quantity,
             inventory.low_stock_threshold
      FROM product_variants variant
-     LEFT JOIN product_colors color ON color.id = variant.color_id
+     LEFT JOIN product_colors color
+       ON color.id = variant.color_id AND color.product_id = variant.product_id
      LEFT JOIN inventory ON inventory.variant_id = variant.id
-     WHERE variant.product_id = ?
-     ORDER BY variant.id ASC${lockClause}`,
+     WHERE variant.product_id = $1
+     ORDER BY variant.id ASC${variantLockClause}`,
     [product.id],
   )
   const [stockRows] = await connection.execute(
     `SELECT COALESCE(SUM(inventory.quantity), 0) AS total_stock
      FROM product_variants variant
      LEFT JOIN inventory ON inventory.variant_id = variant.id
-     WHERE variant.product_id = ? AND variant.is_active = TRUE`,
+     WHERE variant.product_id = $1 AND variant.is_active = TRUE`,
     [product.id],
   )
   return publicProduct({
@@ -211,9 +248,9 @@ async function getProductDetails(connection, product, lock = false) {
       id: String(color.id),
       name: color.name,
       hex: color.color_hex,
-      sortOrder: Number(color.sort_order),
+      sortOrder: safeDatabaseInteger(color.sort_order, 'product colour sort order'),
       isActive: Boolean(Number(color.is_active)),
-      stock: Number(color.stock ?? 0),
+      stock: safeDatabaseInteger(color.stock ?? 0, 'product colour stock total'),
     })),
     images: imageRows.map((image) => ({
       id: String(image.id),
@@ -221,16 +258,25 @@ async function getProductDetails(connection, product, lock = false) {
       altText: image.alt_text,
       colorName: image.color_name,
       colorId: image.color_id == null ? null : String(image.color_id),
-      colorSortOrder: Number(image.color_sort_order ?? image.sort_order),
+      colorSortOrder: safeDatabaseInteger(
+        image.color_sort_order ?? image.sort_order,
+        'image colour sort order',
+      ),
       isColorPrimary: Boolean(Number(image.is_color_primary)),
-      sortOrder: image.sort_order,
+      sortOrder: safeDatabaseInteger(image.sort_order, 'image sort order'),
       isPrimary: Boolean(Number(image.is_primary)),
       storageProvider: image.storage_provider,
       storagePublicId: image.storage_public_id,
       format: image.image_format,
-      bytes: image.file_size_bytes === null ? null : Number(image.file_size_bytes),
-      width: image.image_width === null ? null : Number(image.image_width),
-      height: image.image_height === null ? null : Number(image.image_height),
+      bytes: image.file_size_bytes === null
+        ? null
+        : safeDatabaseInteger(image.file_size_bytes, 'image file size'),
+      width: image.image_width === null
+        ? null
+        : safeDatabaseInteger(image.image_width, 'image width'),
+      height: image.image_height === null
+        ? null
+        : safeDatabaseInteger(image.image_height, 'image height'),
     })),
     variants: variantRows.map((variant) => ({
       id: String(variant.id),
@@ -240,8 +286,11 @@ async function getProductDetails(connection, product, lock = false) {
       color: variant.color_name,
       colorHex: variant.color_hex,
       isActive: Boolean(Number(variant.is_active)),
-      stock: Number(variant.quantity ?? 0),
-      lowStockThreshold: Number(variant.low_stock_threshold ?? 5),
+      stock: safeDatabaseInteger(variant.quantity ?? 0, 'variant quantity'),
+      lowStockThreshold: safeDatabaseInteger(
+        variant.low_stock_threshold ?? 5,
+        'variant low-stock threshold',
+      ),
     })),
     total_stock: stockRows[0]?.total_stock ?? 0,
   })
@@ -291,7 +340,7 @@ async function assertCategoryParentAllowed(connection, categoryId, parentId, com
     }
     visited.add(normalized)
     const [rows] = await connection.execute(
-      'SELECT parent_category_id FROM categories WHERE id = ? AND company_id = ? LIMIT 1',
+      'SELECT parent_category_id FROM categories WHERE id = $1 AND company_id = $2 LIMIT 1',
       [currentId, companyId],
     )
     if (rows.length === 0) {
@@ -304,7 +353,7 @@ async function assertCategoryParentAllowed(connection, categoryId, parentId, com
 async function assertCategoryOwned(connection, categoryId, companyId) {
   if (categoryId === null || categoryId === undefined) return
   const [rows] = await connection.execute(
-    'SELECT id FROM categories WHERE id = ? AND company_id = ? LIMIT 1',
+    'SELECT id FROM categories WHERE id = $1 AND company_id = $2 LIMIT 1',
     [categoryId, companyId],
   )
   if (!rows[0]) {
@@ -317,7 +366,7 @@ async function findProductColor(connection, productId, { colorId, colorName }) {
   const [rows] = await connection.execute(
     `SELECT id, name, color_hex
      FROM product_colors
-     WHERE product_id = ? AND ${colorId ? 'id = ?' : 'name = ?'} AND is_active = TRUE
+     WHERE product_id = $1 AND ${colorId ? 'id = $2' : 'name = $2'} AND is_active = TRUE
      LIMIT 1 FOR UPDATE`,
     [productId, colorId ?? colorName],
   )
@@ -340,22 +389,26 @@ async function insertProductImage(pool, productId, body, admin, storageMetadata 
       `SELECT COALESCE(
                 (SELECT MAX(sort_order)
                  FROM product_images
-                 WHERE product_id = ?),
+                 WHERE product_id = $1),
                 -1
               ) AS max_order,
               COALESCE(MAX(color_sort_order), -1) AS max_color_order
        FROM product_images
-       WHERE product_id = ? AND color_id <=> ?
-       FOR UPDATE`,
-      [productId, productId, color?.id ?? null],
+       WHERE product_id = $1 AND color_id IS NOT DISTINCT FROM $2`,
+      [productId, color?.id ?? null],
     )
-    const sortOrder = Number(rows[0]?.max_order ?? -1) + 1
-    const colorSortOrder = Number(rows[0]?.max_color_order ?? -1) + 1
-    const isPrimary = Boolean(body.isPrimary || Number(rows[0]?.max_order ?? -1) < 0)
+    const maxOrder = safeDatabaseInteger(rows[0]?.max_order ?? -1, 'image sort order')
+    const maxColorOrder = safeDatabaseInteger(
+      rows[0]?.max_color_order ?? -1,
+      'image colour sort order',
+    )
+    const sortOrder = safeIntegerSum(maxOrder, 1, 'image sort order')
+    const colorSortOrder = safeIntegerSum(maxColorOrder, 1, 'image colour sort order')
+    const isPrimary = Boolean(body.isPrimary || maxOrder < 0)
     const isColorPrimary = Boolean(body.isColorPrimary || colorSortOrder === 0)
     if (isPrimary) {
       await connection.execute(
-        'UPDATE product_images SET is_primary = FALSE WHERE product_id = ?',
+        'UPDATE product_images SET is_primary = FALSE WHERE product_id = $1',
         [productId],
       )
     }
@@ -364,7 +417,8 @@ async function insertProductImage(pool, productId, body, admin, storageMetadata 
          (product_id, image_url, storage_provider, storage_public_id, image_format,
           file_size_bytes, image_width, image_height, alt_text, color_name, color_id,
           sort_order, color_sort_order, is_primary, is_color_primary)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       RETURNING id`,
       [
         productId,
         body.url,
@@ -430,21 +484,21 @@ export function createAdminCatalogService(pool) {
   }
 
   return {
-    async getDashboard(companyId) {
+    async getDashboard(companyId, includeGlobalActivity = false) {
       const [[productRows], [categoryRows], [orderRows], [inventoryRows], [activityRows]] =
         await Promise.all([
           database.execute(
             `SELECT status, COUNT(*) AS count
-             FROM products WHERE company_id = ? GROUP BY status`,
+             FROM products WHERE company_id = $1 GROUP BY status`,
             [companyId],
           ),
           database.execute(
-            'SELECT COUNT(*) AS count FROM categories WHERE company_id = ? AND is_active = TRUE',
+            'SELECT COUNT(*) AS count FROM categories WHERE company_id = $1 AND is_active = TRUE',
             [companyId],
           ),
           database.execute(
             `SELECT status, COUNT(*) AS count
-             FROM orders WHERE company_id = ? GROUP BY status`,
+             FROM orders WHERE company_id = $1 GROUP BY status`,
             [companyId],
           ),
           database.execute(
@@ -452,27 +506,27 @@ export function createAdminCatalogService(pool) {
              FROM inventory
              JOIN product_variants variant ON variant.id = inventory.variant_id
              JOIN products product ON product.id = variant.product_id
-             WHERE product.company_id = ?
+             WHERE product.company_id = $1
                AND inventory.quantity <= inventory.low_stock_threshold`,
             [companyId],
           ),
           database.execute(
             `SELECT id, action, entity_type, entity_id, created_at
              FROM admin_audit_logs
-             WHERE company_id = ?
+             WHERE company_id = $1${includeGlobalActivity ? ' OR company_id IS NULL' : ''}
              ORDER BY created_at DESC, id DESC
              LIMIT 8`,
             [companyId],
           ),
         ])
       const countByStatus = (rows) => Object.fromEntries(
-        rows.map((row) => [row.status, Number(row.count)]),
+        rows.map((row) => [row.status, safeDatabaseInteger(row.count, 'dashboard count')]),
       )
       return {
         products: countByStatus(productRows),
-        activeCategories: Number(categoryRows[0]?.count ?? 0),
+        activeCategories: safeDatabaseInteger(categoryRows[0]?.count ?? 0, 'category count'),
         orders: countByStatus(orderRows),
-        lowStockVariants: Number(inventoryRows[0]?.count ?? 0),
+        lowStockVariants: safeDatabaseInteger(inventoryRows[0]?.count ?? 0, 'low-stock variant count'),
         recentActivity: activityRows.map((row) => ({
           id: String(row.id),
           action: row.action,
@@ -484,18 +538,22 @@ export function createAdminCatalogService(pool) {
     },
 
     async listProducts(filters, companyId) {
-      const conditions = ['p.company_id = ?']
+      const conditions = ['p.company_id = $1']
       const values = [companyId]
       if (filters.status) {
-        conditions.push('p.status = ?')
+        conditions.push(`p.status = $${values.length + 1}`)
         values.push(filters.status)
       }
       if (filters.categoryId) {
-        conditions.push('p.category_id = ?')
+        conditions.push(`p.category_id = $${values.length + 1}`)
         values.push(filters.categoryId)
       }
       if (filters.search) {
-        conditions.push('(LOCATE(LOWER(?), LOWER(p.name)) > 0 OR LOCATE(LOWER(?), LOWER(p.sku)) > 0)')
+        const searchIndex = values.length + 1
+        conditions.push(
+          `(STRPOS(LOWER(p.name), LOWER($${searchIndex})) > 0 OR ` +
+          `STRPOS(LOWER(p.sku), LOWER($${searchIndex + 1})) > 0)`,
+        )
         values.push(filters.search, filters.search)
       }
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
@@ -518,14 +576,15 @@ export function createAdminCatalogService(pool) {
                     WHERE variant.product_id = p.id AND variant.is_active = TRUE
                   ), 0) AS total_stock
            FROM products p
-           LEFT JOIN categories c ON c.id = p.category_id
+           LEFT JOIN categories c
+             ON c.id = p.category_id AND c.company_id = p.company_id
            ${where}
            ORDER BY ${orderBy}
-           LIMIT ? OFFSET ?`,
+           LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
           [...values, filters.limit, offset],
         ),
       ])
-      const total = Number(countRows[0]?.total ?? 0)
+      const total = safeDatabaseInteger(countRows[0]?.total ?? 0, 'product count')
       return {
         items: rows.map((row) => ({
           id: String(row.id),
@@ -539,7 +598,7 @@ export function createAdminCatalogService(pool) {
           category: row.category_id === null
             ? null
             : { id: String(row.category_id), name: row.category_name, slug: row.category_slug },
-          stock: Number(row.total_stock),
+          stock: safeDatabaseInteger(row.total_stock, 'product stock total'),
           createdAt: row.created_at,
           updatedAt: row.updated_at,
         })),
@@ -556,8 +615,9 @@ export function createAdminCatalogService(pool) {
       const [rows] = await database.execute(
         `SELECT p.*, c.name AS category_name, c.slug AS category_slug
          FROM products p
-         LEFT JOIN categories c ON c.id = p.category_id
-         WHERE p.id = ? AND p.company_id = ?
+         LEFT JOIN categories c
+           ON c.id = p.category_id AND c.company_id = p.company_id
+         WHERE p.id = $1 AND p.company_id = $2
          LIMIT 1`,
         [id, companyId],
       )
@@ -570,14 +630,16 @@ export function createAdminCatalogService(pool) {
         const { columns, values } = productWriteValues(body)
         await assertCategoryOwned(connection, body.categoryId, admin.companyId)
         const [companyRows] = await connection.execute(
-          'SELECT currency FROM companies WHERE id = ? LIMIT 1',
+          'SELECT currency FROM companies WHERE id = $1 LIMIT 1',
           [admin.companyId],
         )
         if (!companyRows[0]) throw new ApiError(404, 'STORE_NOT_FOUND', 'This store could not be found.')
         const [result] = await connection.execute(
           `INSERT INTO products
              (${['company_id', 'currency', ...columns, 'status'].join(', ')})
-           VALUES (${[admin.companyId, companyRows[0].currency, ...values, body.status].map(() => '?').join(', ')})`,
+           VALUES (${[admin.companyId, companyRows[0].currency, ...values, body.status]
+             .map((_, index) => `$${index + 1}`).join(', ')})
+           RETURNING id`,
           [admin.companyId, companyRows[0].currency, ...values, body.status],
         )
         await writeAudit(connection, admin, 'product.created', 'product', result.insertId, {
@@ -605,8 +667,8 @@ export function createAdminCatalogService(pool) {
         if (columns.length > 0) {
           await connection.execute(
             `UPDATE products
-             SET ${columns.map((column) => `${column} = ?`).join(', ')}
-             WHERE id = ? AND company_id = ?`,
+             SET ${columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+             WHERE id = $${values.length + 1} AND company_id = $${values.length + 2}`,
             [...values, id, admin.companyId],
           )
         }
@@ -622,7 +684,7 @@ export function createAdminCatalogService(pool) {
       return inTransaction(database, async (connection) => {
         const product = await getProductRow(connection, id, admin.companyId, true)
         await connection.execute(
-          'UPDATE products SET status = ? WHERE id = ? AND company_id = ?',
+          'UPDATE products SET status = $1 WHERE id = $2 AND company_id = $3',
           [status, id, admin.companyId],
         )
         const action = status === 'active'
@@ -648,8 +710,10 @@ export function createAdminCatalogService(pool) {
          LEFT JOIN categories parent
            ON parent.id = category.parent_category_id
           AND parent.company_id = category.company_id
-         LEFT JOIN products product ON product.category_id = category.id
-         WHERE category.company_id = ?
+         LEFT JOIN products product
+           ON product.category_id = category.id
+          AND product.company_id = category.company_id
+         WHERE category.company_id = $1
          GROUP BY category.id, category.name, category.slug, category.description,
                   category.parent_category_id, category.is_active, category.created_at,
                   category.updated_at, parent.name
@@ -666,7 +730,7 @@ export function createAdminCatalogService(pool) {
           : { id: String(row.parent_category_id), name: row.parent_name },
         parentCategoryId: row.parent_category_id === null ? null : String(row.parent_category_id),
         isActive: Boolean(Number(row.is_active)),
-        productCount: Number(row.product_count),
+        productCount: safeDatabaseInteger(row.product_count, 'category product count'),
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       }))
@@ -683,7 +747,8 @@ export function createAdminCatalogService(pool) {
         const { columns, values } = categoryWriteValues(body)
         const [result] = await connection.execute(
           `INSERT INTO categories (${['company_id', ...columns].join(', ')})
-           VALUES (${['company_id', ...columns].map(() => '?').join(', ')})`,
+           VALUES (${['company_id', ...columns].map((_, index) => `$${index + 1}`).join(', ')})
+           RETURNING id`,
           [admin.companyId, ...values],
         )
         await writeAudit(connection, admin, 'category.created', 'category', result.insertId, {
@@ -706,8 +771,8 @@ export function createAdminCatalogService(pool) {
         }
         const { columns, values } = categoryWriteValues(body)
         await connection.execute(
-          `UPDATE categories SET ${columns.map((column) => `${column} = ?`).join(', ')}
-           WHERE id = ? AND company_id = ?`,
+          `UPDATE categories SET ${columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+           WHERE id = $${values.length + 1} AND company_id = $${values.length + 2}`,
           [...values, id, admin.companyId],
         )
         await writeAudit(connection, admin, 'category.updated', 'category', id, {
@@ -721,13 +786,18 @@ export function createAdminCatalogService(pool) {
       return inTransaction(database, async (connection) => {
         await getProductRow(connection, productId, admin.companyId, true)
         const [orderRows] = await connection.execute(
-          'SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM product_colors WHERE product_id = ? FOR UPDATE',
+          'SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM product_colors WHERE product_id = $1',
           [productId],
         )
-        const sortOrder = Number(orderRows[0]?.max_order ?? -1) + 1
+        const sortOrder = safeIntegerSum(
+          safeDatabaseInteger(orderRows[0]?.max_order ?? -1, 'product colour sort order'),
+          1,
+          'product colour sort order',
+        )
         const [result] = await connection.execute(
           `INSERT INTO product_colors (product_id, name, color_hex, sort_order)
-           VALUES (?, ?, ?, ?)`,
+           VALUES ($1, $2, $3, $4)
+           RETURNING id`,
           [productId, body.name, body.colorHex ?? null, sortOrder],
         )
         await writeAudit(connection, admin, 'product.color.created', 'product', productId, {
@@ -751,25 +821,44 @@ export function createAdminCatalogService(pool) {
         const [colorRows] = await connection.execute(
           `SELECT id, name, color_hex, sort_order, is_active
            FROM product_colors
-           WHERE id = ? AND product_id = ?
+           WHERE id = $1 AND product_id = $2
            LIMIT 1 FOR UPDATE`,
           [colorId, productId],
         )
         const current = colorRows[0]
         if (!current) throw new ApiError(404, 'COLOR_NOT_FOUND', 'Product colour was not found.')
+        const wasActive = Boolean(current.is_active)
         const name = body.name ?? current.name
         const colorHex = Object.hasOwn(body, 'colorHex') ? body.colorHex : current.color_hex
+        const isActive = Object.hasOwn(body, 'isActive') ? body.isActive : current.is_active
         await connection.execute(
-          'UPDATE product_colors SET name = ?, color_hex = ? WHERE id = ? AND product_id = ?',
-          [name, colorHex, colorId, productId],
+          `UPDATE product_colors
+           SET name = $1, color_hex = $2, is_active = $3
+           WHERE id = $4 AND product_id = $5`,
+          [name, colorHex, isActive, colorId, productId],
         )
         await connection.execute(
-          'UPDATE product_variants SET color_name = ?, color_hex = ? WHERE color_id = ?',
-          [name, colorHex, colorId],
+          `UPDATE product_variants
+           SET color_name = $1, color_hex = $2
+           WHERE product_id = $3 AND color_id = $4`,
+          [name, colorHex, productId, colorId],
         )
+        if (wasActive && !isActive) {
+          await connection.execute(
+            'UPDATE product_variants SET is_active = FALSE WHERE product_id = $1 AND color_id = $2',
+            [productId, colorId],
+          )
+        } else if (!wasActive && isActive) {
+          await connection.execute(
+            'UPDATE product_variants SET is_active = TRUE WHERE product_id = $1 AND color_id = $2',
+            [productId, colorId],
+          )
+        }
         await connection.execute(
-          'UPDATE product_images SET color_name = ? WHERE color_id = ?',
-          [name, colorId],
+          `UPDATE product_images
+           SET color_name = $1
+           WHERE product_id = $2 AND color_id = $3`,
+          [name, productId, colorId],
         )
         await writeAudit(connection, admin, 'product.color.updated', 'product', productId, {
           colorId: String(colorId),
@@ -779,8 +868,8 @@ export function createAdminCatalogService(pool) {
           id: String(colorId),
           name,
           hex: colorHex,
-          sortOrder: Number(current.sort_order),
-          isActive: Boolean(Number(current.is_active)),
+          sortOrder: safeDatabaseInteger(current.sort_order, 'product colour sort order'),
+          isActive: Boolean(isActive),
         }
       })
     },
@@ -797,7 +886,7 @@ export function createAdminCatalogService(pool) {
       return inTransaction(database, async (connection) => {
         await getProductRow(connection, productId, admin.companyId, true)
         const [rows] = await connection.execute(
-          'SELECT id, sort_order FROM product_images WHERE product_id = ? ORDER BY sort_order ASC FOR UPDATE',
+          'SELECT id, sort_order FROM product_images WHERE product_id = $1 ORDER BY sort_order ASC FOR UPDATE',
           [productId],
         )
         const existingIds = rows.map((row) => String(row.id))
@@ -807,23 +896,31 @@ export function createAdminCatalogService(pool) {
         ) {
           throw new ApiError(400, 'INVALID_IMAGE_ORDER', 'Provide every image belonging to the product exactly once.')
         }
-        const maxOrder = Math.max(-1, ...rows.map((row) => Number(row.sort_order)))
-        const offset = maxOrder + body.imageIds.length + 1
-        if (offset + body.imageIds.length > 4294967295) {
+        const maxOrder = Math.max(
+          -1,
+          ...rows.map((row) => safeDatabaseInteger(row.sort_order, 'image sort order')),
+        )
+        const offset = safeIntegerSum(
+          safeIntegerSum(maxOrder, body.imageIds.length, 'image sort order'),
+          1,
+          'image sort order',
+        )
+        const finalOrderLimit = safeIntegerSum(offset, body.imageIds.length, 'image sort order')
+        if (finalOrderLimit > 4294967295) {
           throw new ApiError(409, 'IMAGE_ORDER_LIMIT', 'The image order cannot be updated.')
         }
         await connection.execute(
-          'UPDATE product_images SET sort_order = sort_order + ? WHERE product_id = ?',
+          'UPDATE product_images SET sort_order = sort_order + $1 WHERE product_id = $2',
           [offset, productId],
         )
         for (let index = 0; index < body.imageIds.length; index += 1) {
           await connection.execute(
-            'UPDATE product_images SET sort_order = ?, is_primary = FALSE WHERE id = ? AND product_id = ?',
+            'UPDATE product_images SET sort_order = $1, is_primary = FALSE WHERE id = $2 AND product_id = $3',
             [index, body.imageIds[index], productId],
           )
         }
         await connection.execute(
-          'UPDATE product_images SET is_primary = TRUE WHERE id = ? AND product_id = ?',
+          'UPDATE product_images SET is_primary = TRUE WHERE id = $1 AND product_id = $2',
           [body.primaryImageId, productId],
         )
         await writeAudit(connection, admin, 'product.images.reordered', 'product', productId, {
@@ -843,7 +940,7 @@ export function createAdminCatalogService(pool) {
         const [rows] = await connection.execute(
           `SELECT id
            FROM product_images
-           WHERE product_id = ? AND color_id <=> ?
+          WHERE product_id = $1 AND color_id IS NOT DISTINCT FROM $2
            ORDER BY color_sort_order ASC, id ASC
            FOR UPDATE`,
           [productId, body.colorId],
@@ -859,8 +956,9 @@ export function createAdminCatalogService(pool) {
           const imageId = body.imageIds[index]
           await connection.execute(
             `UPDATE product_images
-             SET color_sort_order = ?, is_color_primary = ?
-             WHERE id = ? AND product_id = ? AND color_id <=> ?`,
+             SET color_sort_order = $1, is_color_primary = $2
+             WHERE id = $3 AND product_id = $4
+               AND color_id IS NOT DISTINCT FROM $5`,
             [index, imageId === body.primaryImageId, imageId, productId, body.colorId],
           )
         }
@@ -883,21 +981,25 @@ export function createAdminCatalogService(pool) {
         const [rows] = await connection.execute(
           `SELECT id, is_primary, is_color_primary, color_id,
                   storage_provider, storage_public_id
-           FROM product_images WHERE id = ? AND product_id = ? FOR UPDATE`,
+          FROM product_images WHERE id = $1 AND product_id = $2 FOR UPDATE`,
           [imageId, productId],
         )
         if (rows.length === 0) throw new ApiError(404, 'IMAGE_NOT_FOUND', 'Product image was not found.')
         await connection.execute(
-          'DELETE FROM product_images WHERE id = ? AND product_id = ?',
+          'DELETE FROM product_images WHERE id = $1 AND product_id = $2',
           [imageId, productId],
         )
         if (Number(rows[0].is_primary)) {
           await connection.execute(
             `UPDATE product_images
              SET is_primary = TRUE
-             WHERE product_id = ?
-             ORDER BY sort_order ASC, id ASC
-             LIMIT 1`,
+             WHERE product_id = $1
+               AND id = (
+                 SELECT id FROM product_images
+                 WHERE product_id = $1
+                 ORDER BY sort_order ASC, id ASC
+                 LIMIT 1
+               )`,
             [productId],
           )
         }
@@ -905,9 +1007,14 @@ export function createAdminCatalogService(pool) {
           await connection.execute(
             `UPDATE product_images
              SET is_color_primary = TRUE
-             WHERE product_id = ? AND color_id <=> ?
-             ORDER BY color_sort_order ASC, id ASC
-             LIMIT 1`,
+             WHERE product_id = $1
+               AND color_id IS NOT DISTINCT FROM $2
+               AND id = (
+                 SELECT id FROM product_images
+                 WHERE product_id = $1 AND color_id IS NOT DISTINCT FROM $2
+                 ORDER BY color_sort_order ASC, id ASC
+                 LIMIT 1
+               )`,
             [productId, rows[0].color_id],
           )
         }
@@ -930,7 +1037,7 @@ export function createAdminCatalogService(pool) {
         if (!color && body.color) {
           const [colorRows] = await connection.execute(
             `SELECT id, name, color_hex
-             FROM product_colors WHERE product_id = ? AND name = ?
+            FROM product_colors WHERE product_id = $1 AND name = $2
              LIMIT 1 FOR UPDATE`,
             [productId, body.color],
           )
@@ -943,17 +1050,25 @@ export function createAdminCatalogService(pool) {
             : null
           if (!color) {
             const [orderRows] = await connection.execute(
-              'SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM product_colors WHERE product_id = ? FOR UPDATE',
+              'SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM product_colors WHERE product_id = $1',
               [productId],
             )
             const [colorResult] = await connection.execute(
               `INSERT INTO product_colors (product_id, name, color_hex, sort_order)
-               VALUES (?, ?, ?, ?)`,
+               VALUES ($1, $2, $3, $4)
+               RETURNING id`,
               [
                 productId,
                 body.color,
                 body.colorHex ?? null,
-                Number(orderRows[0]?.max_order ?? -1) + 1,
+                safeIntegerSum(
+                  safeDatabaseInteger(
+                    orderRows[0]?.max_order ?? -1,
+                    'product colour sort order',
+                  ),
+                  1,
+                  'product colour sort order',
+                ),
               ],
             )
             color = {
@@ -969,18 +1084,19 @@ export function createAdminCatalogService(pool) {
         const [variantResult] = await connection.execute(
           `INSERT INTO product_variants
              (product_id, sku, size_label, color_name, color_hex, color_id)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id`,
           [productId, body.sku, body.size, color.name, color.hex, color.id],
         )
         await connection.execute(
-          'INSERT INTO inventory (variant_id, quantity, low_stock_threshold) VALUES (?, ?, ?)',
+          'INSERT INTO inventory (variant_id, quantity, low_stock_threshold) VALUES ($1, $2, $3)',
           [variantResult.insertId, body.quantity, body.lowStockThreshold],
         )
         if (body.quantity > 0) {
           await connection.execute(
             `INSERT INTO inventory_adjustments
                (variant_id, admin_user_id, quantity_delta, reason, notes)
-             VALUES (?, ?, ?, 'correction', 'Initial variant stock')`,
+             VALUES ($1, $2, $3, 'correction', 'Initial variant stock')`,
             [variantResult.insertId, admin.id, body.quantity],
           )
         }
@@ -1007,7 +1123,7 @@ export function createAdminCatalogService(pool) {
         await getProductRow(connection, productId, admin.companyId, true)
         const [rows] = await connection.execute(
           `SELECT id, color_id, color_name, color_hex FROM product_variants
-           WHERE id = ? AND product_id = ? FOR UPDATE`,
+          WHERE id = $1 AND product_id = $2 FOR UPDATE`,
           [variantId, productId],
         )
         if (rows.length === 0) throw new ApiError(404, 'VARIANT_NOT_FOUND', 'Product variant was not found.')
@@ -1042,20 +1158,23 @@ export function createAdminCatalogService(pool) {
           if (color) {
             const colorHex = Object.hasOwn(body, 'colorHex') ? body.colorHex : color.hex
             await connection.execute(
-              'UPDATE product_colors SET color_hex = ? WHERE id = ? AND product_id = ?',
+              'UPDATE product_colors SET color_hex = $1 WHERE id = $2 AND product_id = $3',
               [colorHex ?? null, color.id, productId],
             )
             await connection.execute(
-              'UPDATE product_variants SET color_hex = ? WHERE color_id = ?',
-              [colorHex ?? null, color.id],
+              `UPDATE product_variants
+               SET color_hex = $1
+               WHERE product_id = $2 AND color_id = $3`,
+              [colorHex ?? null, productId, color.id],
             )
             columns.push('color_id', 'color_name', 'color_hex')
             values.push(color.id, color.name, colorHex ?? null)
           }
         }
         await connection.execute(
-          `UPDATE product_variants SET ${columns.map((column) => `${column} = ?`).join(', ')}
-           WHERE id = ? AND product_id = ?`,
+          `UPDATE product_variants
+           SET ${columns.map((column, index) => `${column} = $${index + 1}`).join(', ')}
+           WHERE id = $${values.length + 1} AND product_id = $${values.length + 2}`,
           [...values, variantId, productId],
         )
         await writeAudit(connection, admin, 'product.variant.updated', 'product', productId, {
@@ -1071,8 +1190,8 @@ export function createAdminCatalogService(pool) {
     },
 
     async listInventory(filters, companyId) {
-      const conditions = []
-      const values = []
+      const conditions = ['product.company_id = $1']
+      const values = [companyId]
       if (filters.lowStock === 'true') {
         conditions.push('inventory.quantity <= inventory.low_stock_threshold')
       }
@@ -1080,15 +1199,14 @@ export function createAdminCatalogService(pool) {
         conditions.push('inventory.quantity > inventory.low_stock_threshold')
       }
       if (filters.search) {
+        const searchIndex = values.length + 1
         conditions.push(`(
-          LOCATE(LOWER(?), LOWER(product.name)) > 0 OR
-          LOCATE(LOWER(?), LOWER(product.sku)) > 0 OR
-          LOCATE(LOWER(?), LOWER(variant.sku)) > 0
+          STRPOS(LOWER(product.name), LOWER($${searchIndex})) > 0 OR
+          STRPOS(LOWER(product.sku), LOWER($${searchIndex + 1})) > 0 OR
+          STRPOS(LOWER(variant.sku), LOWER($${searchIndex + 2})) > 0
         )`)
         values.push(filters.search, filters.search, filters.search)
       }
-      conditions.unshift('product.company_id = ?')
-      values.unshift(companyId)
       const where = `WHERE ${conditions.join(' AND ')}`
       const [rows] = await database.execute(
         `SELECT variant.id, variant.product_id, variant.sku, variant.size_label,
@@ -1112,8 +1230,11 @@ export function createAdminCatalogService(pool) {
         size: row.size_label,
         color: row.color_name,
         isActive: Boolean(Number(row.is_active)),
-        quantity: Number(row.quantity),
-        lowStockThreshold: Number(row.low_stock_threshold),
+        quantity: safeDatabaseInteger(row.quantity, 'inventory quantity'),
+        lowStockThreshold: safeDatabaseInteger(
+          row.low_stock_threshold,
+          'inventory low-stock threshold',
+        ),
         updatedAt: row.updated_at,
       }))
     },
@@ -1125,12 +1246,12 @@ export function createAdminCatalogService(pool) {
            FROM product_variants variant
            JOIN inventory ON inventory.variant_id = variant.id
            JOIN products product ON product.id = variant.product_id
-           WHERE variant.id = ? AND variant.product_id = ? AND product.company_id = ?
-           FOR UPDATE`,
+           WHERE variant.id = $1 AND variant.product_id = $2 AND product.company_id = $3
+           FOR UPDATE OF variant, inventory, product`,
           [variantId, productId, admin.companyId],
         )
         if (rows.length === 0) throw new ApiError(404, 'VARIANT_NOT_FOUND', 'Product variant was not found.')
-        const previousQuantity = Number(rows[0].quantity)
+        const previousQuantity = safeDatabaseInteger(rows[0].quantity, 'inventory quantity')
         const quantityDelta = body.quantity - previousQuantity
         const validReasons = quantityDelta > 0
           ? ['restock', 'return', 'release', 'correction']
@@ -1139,14 +1260,14 @@ export function createAdminCatalogService(pool) {
           throw new ApiError(400, 'INVALID_ADJUSTMENT_REASON', 'The adjustment reason does not match the stock change.')
         }
         await connection.execute(
-          'UPDATE inventory SET quantity = ? WHERE variant_id = ?',
+          'UPDATE inventory SET quantity = $1 WHERE variant_id = $2',
           [body.quantity, variantId],
         )
         if (quantityDelta !== 0) {
           await connection.execute(
             `INSERT INTO inventory_adjustments
                (variant_id, admin_user_id, quantity_delta, reason, notes)
-             VALUES (?, ?, ?, ?, ?)`,
+               VALUES ($1, $2, $3, $4, $5)`,
             [variantId, admin.id, quantityDelta, body.reason, body.notes ?? null],
           )
           await writeAudit(connection, admin, 'inventory.adjusted', 'product_variant', variantId, {

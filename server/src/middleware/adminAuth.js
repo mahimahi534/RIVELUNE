@@ -47,7 +47,7 @@ export function requireAdminSession(pool) {
       }
 
       const tokenHash = hashToken(token)
-      const [rows] = await database.execute(
+      const [rows] = await database.query(
         `SELECT
            session.csrf_token_hash,
            admin.id,
@@ -57,8 +57,8 @@ export function requireAdminSession(pool) {
            admin.company_id
          FROM admin_sessions session
          JOIN admin_users admin ON admin.id = session.admin_user_id
-         WHERE session.token_hash = ?
-           AND session.expires_at > UTC_TIMESTAMP()
+         WHERE session.token_hash = $1
+           AND session.expires_at > CURRENT_TIMESTAMP
            AND admin.is_active = TRUE
          LIMIT 1`,
         [tokenHash],
@@ -81,8 +81,8 @@ export function requireAdminSession(pool) {
         tokenHash,
         csrfTokenHash: admin.csrf_token_hash,
       }
-      await database.execute(
-        'UPDATE admin_sessions SET last_seen_at = UTC_TIMESTAMP() WHERE token_hash = ?',
+      await database.query(
+        'UPDATE admin_sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE token_hash = $1',
         [tokenHash],
       )
       return next()

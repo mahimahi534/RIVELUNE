@@ -1,7 +1,41 @@
 import { emitKeypressEvents } from 'node:readline'
 import { createInterface } from 'node:readline/promises'
+import { pathToFileURL } from 'node:url'
 import { hashPassword } from '../utils/passwordHash.js'
 import { getDatabasePool, closeDatabasePool } from '../config/database.js'
+
+// Stable PostgreSQL advisory lock key: class 0x52495645 ("RIVE"), object 1 (first-admin setup).
+const FIRST_ADMIN_LOCK_CLASS = 0x52495645
+const FIRST_ADMIN_LOCK_OBJECT = 1
+const LOCK_ACQUISITION_TIMEOUT_MS = 10_000
+const LOCK_POLL_INTERVAL_MS = 100
+
+async function acquireFirstAdminLock(connection, timeoutMs, pollIntervalMs) {
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    const [rows] = await connection.query(
+      'SELECT pg_try_advisory_lock($1, $2) AS acquired',
+      [FIRST_ADMIN_LOCK_CLASS, FIRST_ADMIN_LOCK_OBJECT],
+    )
+    if (rows[0]?.acquired === true) return true
+
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return false
+    await new Promise((resolve) => {
+      setTimeout(resolve, Math.min(pollIntervalMs, remaining))
+    })
+  }
+}
+
+function logCleanupErrors(logger, errors) {
+  for (const error of errors) {
+    try {
+      logger.error('Administrator setup cleanup failed.', error)
+    } catch {
+      // Cleanup reporting must not replace the original setup error.
+    }
+  }
+}
 
 function readHidden(prompt) {
   const input = process.stdin
@@ -42,16 +76,25 @@ function readHidden(prompt) {
   })
 }
 
-async function createFirstAdmin() {
-  const pool = getDatabasePool()
+export async function createFirstAdmin(options = {}) {
+  const pool = options.pool === undefined ? getDatabasePool() : options.pool
   if (!pool) {
-    throw new Error('MySQL is not configured. Set MYSQL_* variables in server/.env first.')
+    throw new Error('PostgreSQL is not configured. Set DATABASE_URL in server/.env first.')
   }
 
-  const prompts = createInterface({ input: process.stdin, output: process.stdout })
+  const prompts = options.prompts ??
+    createInterface({ input: process.stdin, output: process.stdout })
+  const readPassword = options.readHidden ?? readHidden
+  const hashPasswordFn = options.hashPassword ?? hashPassword
+  const closePool = options.closePool ?? closeDatabasePool
+  const logger = options.logger ?? console
+  const lockTimeoutMs = options.lockTimeoutMs ?? LOCK_ACQUISITION_TIMEOUT_MS
+  const lockPollIntervalMs = options.lockPollIntervalMs ?? LOCK_POLL_INTERVAL_MS
   let connection
   let lockAcquired = false
   let transactionStarted = false
+  let setupError
+  const cleanupErrors = []
   try {
     const email = (await prompts.question('Administrator email: ')).trim().toLowerCase()
     const fullName = (await prompts.question('Administrator full name: ')).trim()
@@ -63,64 +106,101 @@ async function createFirstAdmin() {
     }
 
     prompts.close()
-    let password = await readHidden('Password (12–72 bytes; input hidden): ')
-    let confirmation = await readHidden('Confirm password (input hidden): ')
+    let password = await readPassword('Password (12–72 bytes; input hidden): ')
+    let confirmation = await readPassword('Confirm password (input hidden): ')
     if (Buffer.byteLength(password) < 12 || Buffer.byteLength(password) > 72) {
       throw new Error('Password must be between 12 and 72 bytes.')
     }
     if (password !== confirmation) throw new Error('Passwords do not match.')
 
-    const passwordHash = await hashPassword(password)
+    const passwordHash = await hashPasswordFn(password)
     password = ''
     confirmation = ''
     connection = await pool.getConnection()
-    const [lockRows] = await connection.execute(
-      'SELECT GET_LOCK(?, 10) AS acquired',
-      ['rivelune_first_admin_setup'],
+    lockAcquired = await acquireFirstAdminLock(
+      connection,
+      lockTimeoutMs,
+      lockPollIntervalMs,
     )
-    lockAcquired = Number(lockRows[0]?.acquired) === 1
     if (!lockAcquired) throw new Error('Could not acquire the administrator setup lock. Try again.')
 
     await connection.beginTransaction()
     transactionStarted = true
-    const [existingAdmins] = await connection.execute(
+    const [existingAdmins] = await connection.query(
       'SELECT id FROM admin_users LIMIT 1 FOR UPDATE',
     )
     if (existingAdmins.length > 0) {
       throw new Error('An administrator already exists. This command only creates the first account.')
     }
-    const [result] = await connection.execute(
+    const [result] = await connection.query(
       `INSERT INTO admin_users
          (company_id, email, password_hash, full_name, role, is_active)
-       VALUES (1, ?, ?, ?, 'owner', TRUE)`,
+       VALUES (1, $1, $2, $3, 'owner', TRUE)
+       RETURNING id`,
       [email, passwordHash, fullName],
     )
-    await connection.execute(
+    if (result?.insertId === undefined || result.insertId === null) {
+      throw new Error('The initial administrator could not be created.')
+    }
+    await connection.query(
       `INSERT INTO admin_audit_logs
          (admin_user_id, action, entity_type, entity_id, details)
-       VALUES (?, 'admin.created.initial', 'admin_user', ?, JSON_OBJECT())`,
+       VALUES ($1, 'admin.created.initial', 'admin_user', $2, '{}'::jsonb)`,
       [result.insertId, String(result.insertId)],
     )
     await connection.commit()
     transactionStarted = false
-    console.log(`Created the first RIVELUNE administrator: ${email}`)
+    logger.log(`Created the first RIVELUNE administrator: ${email}`)
   } catch (error) {
-    if (connection && transactionStarted) await connection.rollback()
+    setupError = error
+    if (connection && transactionStarted) {
+      try {
+        await connection.rollback()
+      } catch (rollbackError) {
+        cleanupErrors.push(rollbackError)
+      }
+      transactionStarted = false
+    }
     throw error
   } finally {
-    try {
-      if (connection && lockAcquired) {
-        await connection.execute('SELECT RELEASE_LOCK(?)', ['rivelune_first_admin_setup'])
+    if (connection && lockAcquired) {
+      try {
+        const [rows] = await connection.query(
+          'SELECT pg_advisory_unlock($1, $2) AS released',
+          [FIRST_ADMIN_LOCK_CLASS, FIRST_ADMIN_LOCK_OBJECT],
+        )
+        if (rows[0]?.released !== true) {
+          throw new Error('The administrator setup advisory lock was not released.')
+        }
+      } catch (error) {
+        cleanupErrors.push(error)
       }
-    } finally {
-      connection?.release()
+    }
+    try {
+      await connection?.release()
+    } catch (error) {
+      cleanupErrors.push(error)
+    }
+    try {
       prompts.close()
-      await closeDatabasePool()
+    } catch (error) {
+      cleanupErrors.push(error)
+    }
+    try {
+      await closePool()
+    } catch (error) {
+      cleanupErrors.push(error)
+    }
+    if (cleanupErrors.length > 0) {
+      if (setupError) logCleanupErrors(logger, cleanupErrors)
+      else throw cleanupErrors[0]
     }
   }
 }
 
-createFirstAdmin().catch((error) => {
-  console.error(error.message || 'Administrator setup failed.')
-  process.exitCode = 1
-})
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  createFirstAdmin().catch((error) => {
+    console.error(error.message || 'Administrator setup failed.')
+    process.exitCode = 1
+  })
+}

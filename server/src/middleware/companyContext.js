@@ -55,13 +55,13 @@ export function resolveStoreContext(pool) {
       if (!pool) {
         throw new ApiError(503, 'DATABASE_UNAVAILABLE', 'The store is temporarily unavailable.')
       }
-      const [rows] = await pool.execute(
+      const [rows] = await pool.query(
         `SELECT id
          FROM companies
          WHERE is_active = TRUE
            AND (
-             (? IS NOT NULL AND subdomain = ?)
-             OR (? IS NOT NULL AND custom_domain = ? AND custom_domain_verified_at IS NOT NULL)
+             ($1 IS NOT NULL AND subdomain = $2)
+             OR ($3 IS NOT NULL AND custom_domain = $4 AND custom_domain_verified_at IS NOT NULL)
            )
          LIMIT 1`,
         [slug, slug, domain, domain],
@@ -100,8 +100,8 @@ export function requireAdminCompanyScope(pool) {
       if (!/^[1-9]\d{0,19}$/.test(companyId ?? '')) {
         throw new ApiError(400, 'COMPANY_CONTEXT_REQUIRED', 'Select a store before accessing its administration.')
       }
-      const [rows] = await pool.execute(
-        'SELECT id FROM companies WHERE id = ? AND is_active = TRUE LIMIT 1',
+      const [rows] = await pool.query(
+        'SELECT id FROM companies WHERE id = $1 AND is_active = TRUE LIMIT 1',
         [companyId],
       )
       if (!rows[0]) {
