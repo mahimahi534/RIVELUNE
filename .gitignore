@@ -36,3 +36,5 @@ server/private-data/
 # Safe production environment templates
 !.env.production.example
 !server/.env.production.example
+.vercel
+.env*
