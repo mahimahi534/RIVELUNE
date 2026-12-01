@@ -12,6 +12,13 @@ import { checkDatabaseConnection, getDatabasePool } from './config/database.js'
 import { createCloudinaryImageStorage } from './services/cloudinaryImageStorage.js'
 import { createPrivatePaymentReceiptStorage } from './services/privatePaymentReceiptStorage.js'
 
+const diagnosticPaths = new Set([
+  '/api/admin',
+  '/api/admin/auth/me',
+  '/admin',
+  '/admin/auth/me',
+])
+
 export function createApp({
   databaseHealthCheck = checkDatabaseConnection,
   databasePool = getDatabasePool(),
@@ -19,6 +26,23 @@ export function createApp({
   paymentReceiptStorage = createPrivatePaymentReceiptStorage(),
 } = {}) {
   const app = express()
+
+  app.use((request, _response, next) => {
+    const diagnosticId = request.riveluneDiagnosticId
+
+    if (typeof diagnosticId === 'string') {
+      const pathname = request.path.replace(/\/+$/, '') || '/'
+
+      console.info(JSON.stringify({
+        event: 'express_app_entry',
+        diagnosticId,
+        method: request.method,
+        path: diagnosticPaths.has(pathname) ? pathname : '/other',
+      }))
+    }
+
+    next()
+  })
 
   app.disable('x-powered-by')
   app.set('trust proxy', config.trustProxy)
