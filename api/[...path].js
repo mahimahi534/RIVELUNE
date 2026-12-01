@@ -15,16 +15,29 @@ function safePath(url) {
   return diagnosticPaths.has(pathname) ? pathname : '/other'
 }
 
-export default function handler(request, response) {
-  const diagnosticId = randomUUID()
-  request.riveluneDiagnosticId = diagnosticId
+export function createVercelApiHandler(expressApp) {
+  return function handler(request, response) {
+    const query = request.query
+    if (
+      query &&
+      typeof query === 'object' &&
+      Object.hasOwn(query, '...path')
+    ) {
+      delete query['...path']
+    }
 
-  console.info(JSON.stringify({
-    event: 'vercel_api_entry',
-    diagnosticId,
-    method: request.method,
-    path: safePath(request.url),
-  }))
+    const diagnosticId = randomUUID()
+    request.riveluneDiagnosticId = diagnosticId
 
-  return app(request, response)
+    console.info(JSON.stringify({
+      event: 'vercel_api_entry',
+      diagnosticId,
+      method: request.method,
+      path: safePath(request.url),
+    }))
+
+    return expressApp(request, response)
+  }
 }
+
+export default createVercelApiHandler(app)
