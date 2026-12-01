@@ -6,6 +6,9 @@ import {
   tokensMatch,
 } from '../utils/adminSession.js'
 
+const vercelDeploymentHostnamePattern =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+vercel\.app$/i
+
 function requirePool(pool) {
   if (!pool) {
     throw new ApiError(503, 'DATABASE_UNAVAILABLE', 'The administrator service is temporarily unavailable.')
@@ -13,9 +16,24 @@ function requirePool(pool) {
   return pool
 }
 
+function currentVercelPreviewOrigin() {
+  if (process.env.VERCEL_ENV !== 'preview') return null
+
+  const hostname = process.env.VERCEL_URL
+  if (
+    typeof hostname !== 'string' ||
+    !vercelDeploymentHostnamePattern.test(hostname)
+  ) {
+    return null
+  }
+
+  return `https://${hostname.toLowerCase()}`
+}
+
 export function isTrustedOrigin(origin) {
   if (!origin) return false
   if (config.frontendOrigins.includes(origin)) return true
+  if (origin === currentVercelPreviewOrigin()) return true
   if (!config.storefrontRootDomain) return false
   try {
     const url = new URL(origin)

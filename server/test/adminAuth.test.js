@@ -1,11 +1,48 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { requireAdminSession } from '../src/middleware/adminAuth.js'
+import { config } from '../src/config/env.js'
+import {
+  isTrustedOrigin,
+  requireAdminCsrf,
+  requireAdminSession,
+  requireTrustedOrigin,
+} from '../src/middleware/adminAuth.js'
 import { createAdminAuthService } from '../src/services/adminAuth.service.js'
 import { hashPassword } from '../src/utils/passwordHash.js'
 import { ADMIN_SESSION_COOKIE, hashToken } from '../src/utils/adminSession.js'
 
 const password = 'Admin-auth-test-password-2026!'
+
+async function withVercelEnvironment(overrides, callback) {
+  const original = Object.fromEntries(
+    Object.keys(overrides).map((key) => [key, process.env[key]]),
+  )
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  try {
+    await callback()
+  } finally {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+async function withTrustedOriginConfig(overrides, callback) {
+  const original = {
+    frontendOrigins: config.frontendOrigins,
+    storefrontRootDomain: config.storefrontRootDomain,
+  }
+  Object.assign(config, overrides)
+  try {
+    await callback()
+  } finally {
+    Object.assign(config, original)
+  }
+}
 
 function createAuthPool({ failAudit } = {}) {
   const state = {
@@ -245,4 +282,141 @@ test('logout deletes by parameter and writes empty JSONB audit metadata', async 
   assert.deepEqual(deleteSession.values, ['hashed-session-token'])
   assert.match(auditInsert.sql, /VALUES \(\$1, \$2, 'admin\.logout', 'admin_user', \$3, '\{\}'::jsonb\)/)
   assert.deepEqual(auditInsert.values, ['17', '4', '17'])
+})
+
+test('exact Vercel Preview origin is trusted by origin and CSRF middleware', async () => {
+  const hostname = 'rivelune-preview-branch.vercel.app'
+  const origin = `https://${hostname}`
+  const csrfToken = hashToken('valid-preview-csrf-token')
+
+  await withTrustedOriginConfig(
+    { frontendOrigins: [], storefrontRootDomain: null },
+    async () => {
+      await withVercelEnvironment({
+        VERCEL_ENV: 'preview',
+        VERCEL_URL: hostname,
+      }, async () => {
+        assert.equal(isTrustedOrigin(origin), true)
+
+        let originError
+        requireTrustedOrigin(
+          { get: (name) => name === 'origin' ? origin : undefined },
+          {},
+          (error) => { originError = error },
+        )
+        assert.equal(originError, undefined)
+
+        let csrfError
+        requireAdminCsrf(
+          {
+            get(name) {
+              if (name === 'origin') return origin
+              if (name === 'x-csrf-token') return csrfToken
+              return undefined
+            },
+            adminSession: { csrfTokenHash: csrfToken },
+          },
+          {},
+          (error) => { csrfError = error },
+        )
+        assert.equal(csrfError, undefined)
+      })
+    },
+  )
+})
+
+test('Vercel Preview origin exception rejects non-exact origins', async (t) => {
+  const hostname = 'rivelune-preview-branch.vercel.app'
+  const cases = [
+    ['different Preview deployment', 'https://other-preview.vercel.app'],
+    ['arbitrary Vercel hostname', 'https://another-project.vercel.app'],
+    ['wildcard Vercel origin', 'https://*.vercel.app'],
+    ['non-HTTPS origin', `http://${hostname}`],
+    ['explicit default port', `https://${hostname}:443`],
+    ['unexpected port', `https://${hostname}:8443`],
+  ]
+
+  await withTrustedOriginConfig(
+    { frontendOrigins: [], storefrontRootDomain: null },
+    async () => {
+      await withVercelEnvironment({
+        VERCEL_ENV: 'preview',
+        VERCEL_URL: hostname,
+      }, async () => {
+        for (const [label, origin] of cases) {
+          await t.test(label, () => {
+            assert.equal(isTrustedOrigin(origin), false)
+          })
+        }
+      })
+    },
+  )
+})
+
+test('Vercel Preview origin exception rejects Production, missing, and invalid deployment URLs', async (t) => {
+  const hostname = 'rivelune-preview-branch.vercel.app'
+  const origin = `https://${hostname}`
+
+  await withTrustedOriginConfig(
+    { frontendOrigins: [], storefrontRootDomain: null },
+    async () => {
+      await t.test('Production deployment', async () => {
+        await withVercelEnvironment({
+          VERCEL_ENV: 'production',
+          VERCEL_URL: hostname,
+        }, async () => {
+          assert.equal(isTrustedOrigin(origin), false)
+        })
+      })
+
+      await t.test('missing VERCEL_ENV', async () => {
+        await withVercelEnvironment({
+          VERCEL_ENV: undefined,
+          VERCEL_URL: hostname,
+        }, async () => {
+          assert.equal(isTrustedOrigin(origin), false)
+        })
+      })
+
+      const invalidUrls = [
+        ['missing', undefined],
+        ['empty', ''],
+        ['protocol included', `https://${hostname}`],
+        ['port included', `${hostname}:443`],
+        ['path included', `${hostname}/path`],
+        ['wildcard', '*.vercel.app'],
+        ['invalid hostname label', '-invalid.vercel.app'],
+        ['non-Vercel domain', 'preview.example.com'],
+      ]
+
+      await withVercelEnvironment({ VERCEL_ENV: 'preview' }, async () => {
+        for (const [label, vercelUrl] of invalidUrls) {
+          await t.test(label, async () => {
+            await withVercelEnvironment({ VERCEL_URL: vercelUrl }, async () => {
+              assert.equal(isTrustedOrigin(origin), false)
+            })
+          })
+        }
+      })
+    },
+  )
+})
+
+test('configured frontend origins and storefront domains keep their existing trust behavior', async () => {
+  await withTrustedOriginConfig(
+    {
+      frontendOrigins: ['https://configured.example.com'],
+      storefrontRootDomain: 'shops.example.com',
+    },
+    async () => {
+      await withVercelEnvironment({
+        VERCEL_ENV: 'production',
+        VERCEL_URL: 'rivelune-preview-branch.vercel.app',
+      }, async () => {
+        assert.equal(isTrustedOrigin('https://configured.example.com'), true)
+        assert.equal(isTrustedOrigin('https://north.shops.example.com'), true)
+        assert.equal(isTrustedOrigin('https://other.example.com'), false)
+      })
+    },
+  )
 })

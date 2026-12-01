@@ -4,6 +4,7 @@ import test from 'node:test'
 import express from 'express'
 import { z } from 'zod'
 import { createApp } from '../src/app.js'
+import { config } from '../src/config/env.js'
 import { errorHandler } from '../src/middleware/errorHandler.js'
 import { notFound } from '../src/middleware/notFound.js'
 import { validateRequest } from '../src/middleware/validateRequest.js'
@@ -73,6 +74,41 @@ test('disallowed CORS origins are rejected through the error handler', async () 
     assert.equal(body.error.code, 'CORS_ORIGIN_DENIED')
     assert.equal(response.headers.get('access-control-allow-origin'), null)
   })
+})
+
+test('CORS accepts the exact current Vercel Preview deployment origin', async () => {
+  const hostname = 'rivelune-preview-cors.vercel.app'
+  const origin = `https://${hostname}`
+  const originalEnvironment = {
+    VERCEL_ENV: process.env.VERCEL_ENV,
+    VERCEL_URL: process.env.VERCEL_URL,
+  }
+  const originalConfig = {
+    frontendOrigins: config.frontendOrigins,
+    storefrontRootDomain: config.storefrontRootDomain,
+  }
+
+  process.env.VERCEL_ENV = 'preview'
+  process.env.VERCEL_URL = hostname
+  config.frontendOrigins = []
+  config.storefrontRootDomain = null
+
+  try {
+    await withServer(createApp({ databaseHealthCheck: async () => true }), async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: origin },
+      })
+
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('access-control-allow-origin'), origin)
+    })
+  } finally {
+    for (const [key, value] of Object.entries(originalEnvironment)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    Object.assign(config, originalConfig)
+  }
 })
 
 test('checkout CORS preflight permits the idempotency header from the storefront origin', async () => {
