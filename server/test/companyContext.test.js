@@ -109,11 +109,28 @@ test('storefront tenant selection resolves and normalizes a valid slug using Pos
   assert.equal(await runMiddleware(middleware, request), null)
   assert.equal(request.companyId, '42')
   assert.deepEqual(pool.calls[0].values, ['north-atelier', 'north-atelier', null, null])
-  assert.match(pool.calls[0].sql, /\$1 IS NOT NULL AND subdomain = \$2/)
-  assert.match(pool.calls[0].sql, /\$3 IS NOT NULL AND custom_domain = \$4/)
+  assert.match(pool.calls[0].sql, /\$1::text IS NOT NULL AND subdomain = \$2::text/)
+  assert.match(pool.calls[0].sql, /\$3::text IS NOT NULL AND custom_domain = \$4::text/)
   assert.match(pool.calls[0].sql, /custom_domain_verified_at IS NOT NULL/)
   assert.match(pool.calls[0].sql, /is_active = TRUE/)
   assert.doesNotMatch(pool.calls[0].sql, /\?/)
+})
+
+test('storefront query safely handles both nullable resolution parameters', async () => {
+  await withStorefrontConfig(
+    { storefrontRootDomain: 'stores.example.com', defaultCompanySlug: null },
+    async () => {
+      const pool = createQueryPool(() => [])
+      const request = createRequest({ hostname: 'stores.example.com' })
+
+      const error = await runMiddleware(resolveStoreContext(pool), request)
+
+      assert.equal(error.code, 'STORE_NOT_FOUND')
+      assert.deepEqual(pool.calls[0].values, [null, null, null, null])
+      assert.match(pool.calls[0].sql, /\$1::text IS NOT NULL/)
+      assert.match(pool.calls[0].sql, /\$3::text IS NOT NULL/)
+    },
+  )
 })
 
 test('invalid store slugs are rejected before querying the database', async (t) => {
@@ -142,6 +159,7 @@ test('custom domains resolve only when verified and active', async (t) => {
     assert.equal(await runMiddleware(resolveStoreContext(pool), request), null)
     assert.equal(request.companyId, '52')
     assert.deepEqual(pool.calls[0].values, [null, null, 'shop.example.com', 'shop.example.com'])
+    assert.match(pool.calls[0].sql, /\$3::text IS NOT NULL AND custom_domain = \$4::text/)
     assert.match(pool.calls[0].sql, /custom_domain_verified_at IS NOT NULL/)
     assert.match(pool.calls[0].sql, /is_active = TRUE/)
   })

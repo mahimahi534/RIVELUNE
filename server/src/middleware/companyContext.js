@@ -60,8 +60,8 @@ export function resolveStoreContext(pool) {
          FROM companies
          WHERE is_active = TRUE
            AND (
-             ($1 IS NOT NULL AND subdomain = $2)
-             OR ($3 IS NOT NULL AND custom_domain = $4 AND custom_domain_verified_at IS NOT NULL)
+             ($1::text IS NOT NULL AND subdomain = $2::text)
+             OR ($3::text IS NOT NULL AND custom_domain = $4::text AND custom_domain_verified_at IS NOT NULL)
            )
          LIMIT 1`,
         [slug, slug, domain, domain],
