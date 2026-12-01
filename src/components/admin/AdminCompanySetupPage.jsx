@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useAdminAuth } from '../../context/useAdminAuth.js'
-import { adminApi, uploadAdminImage } from '../../services/adminApi.js'
+import { adminApi, uploadAdminImageDirect } from '../../services/adminApi.js'
 import AdminMessage from './AdminMessage.jsx'
 
 const initialForm = {
@@ -103,7 +103,7 @@ function AdminCompanySetupPage() {
     if (!file) return
     setError('')
     try {
-      const { company: saved } = await uploadAdminImage('/admin/company/brand-image', {
+      const { company: saved } = await uploadAdminImageDirect('/admin/company/brand-image', {
         file,
         brandType,
         csrfToken,

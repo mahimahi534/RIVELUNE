@@ -272,3 +272,133 @@ export function uploadAdminImage(path, {
     xhr.send(formData)
   })
 }
+
+function directUploadPaths(path) {
+  if (path.endsWith('/images/upload')) {
+    return {
+      authorizationPath: `${path}-authorization`,
+      completionPath: `${path}-complete`,
+    }
+  }
+  if (path.endsWith('/brand-image')) {
+    return {
+      authorizationPath: `${path}/upload-authorization`,
+      completionPath: `${path}/upload-complete`,
+    }
+  }
+  throw new AdminApiError('This image upload route is not supported.', {
+    code: 'INVALID_UPLOAD_ROUTE',
+  })
+}
+
+function uploadImageToCloudinary(file, upload, onProgress, xhrFactory) {
+  return new Promise((resolve, reject) => {
+    const xhr = xhrFactory()
+    const formData = new FormData()
+    formData.append('file', file, file.name)
+    formData.append('api_key', upload.apiKey)
+    formData.append('timestamp', String(upload.timestamp))
+    formData.append('signature', upload.signature)
+    formData.append('folder', upload.folder)
+    formData.append('public_id', upload.publicId.slice(upload.folder.length + 1))
+    formData.append('type', upload.type)
+    formData.append('context', upload.context)
+    formData.append('overwrite', String(upload.overwrite))
+    formData.append('unique_filename', String(upload.uniqueFilename))
+    formData.append('use_filename', String(upload.useFilename))
+    formData.append('allowed_formats', upload.allowedFormats.join(','))
+
+    xhr.open(
+      'POST',
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(upload.cloudName)}/image/upload`,
+    )
+    xhr.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable) {
+        onProgress(Math.round((event.loaded / event.total) * 100))
+      }
+    })
+    xhr.addEventListener('error', () => {
+      reject(new AdminApiError('The image provider could not be reached. Try again.', {
+        code: 'IMAGE_PROVIDER_NETWORK_ERROR',
+      }))
+    })
+    xhr.addEventListener('abort', () => {
+      reject(new AdminApiError('The image upload was cancelled.', { code: 'UPLOAD_ABORTED' }))
+    })
+    xhr.addEventListener('load', () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new AdminApiError('Cloudinary could not save the image. Please retry.', {
+          status: xhr.status,
+          code: 'IMAGE_PROVIDER_ERROR',
+        }))
+        return
+      }
+      resolve()
+    })
+    xhr.send(formData)
+  })
+}
+
+export async function uploadAdminImageDirect(path, {
+  file,
+  altText,
+  colorId,
+  brandType,
+  csrfToken,
+  onProgress = () => {},
+  xhrFactory = () => new XMLHttpRequest(),
+} = {}) {
+  if (!file || !Number.isSafeInteger(file.size) || file.size < 1) {
+    throw new AdminApiError('Choose an image file to upload.', { code: 'INVALID_IMAGE_FILE' })
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new AdminApiError('Product images must be 5 MB or smaller.', {
+      status: 413,
+      code: 'IMAGE_TOO_LARGE',
+    })
+  }
+  const { authorizationPath, completionPath } = directUploadPaths(path)
+  const metadata = {
+    ...(altText ? { altText } : {}),
+    ...(colorId ? { colorId } : {}),
+    ...(brandType ? { brandType } : {}),
+  }
+  const authorizationPayload = await adminApi(authorizationPath, {
+    method: 'POST',
+    csrfToken,
+    body: metadata,
+  })
+  const upload = authorizationPayload?.upload
+  if (
+    typeof upload?.cloudName !== 'string' ||
+    !/^[a-z0-9-]+$/i.test(upload.cloudName) ||
+    typeof upload.apiKey !== 'string' ||
+    typeof upload.publicId !== 'string' ||
+    typeof upload.folder !== 'string' ||
+    typeof upload.timestamp !== 'number' ||
+    typeof upload.signature !== 'string' ||
+    typeof upload.context !== 'string' ||
+    upload.type !== 'upload' ||
+    !Array.isArray(upload.allowedFormats)
+  ) {
+    throw new AdminApiError('The server returned invalid image upload authorization.', {
+      code: 'INVALID_RESPONSE',
+    })
+  }
+
+  await uploadImageToCloudinary(file, upload, onProgress, xhrFactory)
+
+  return adminApi(completionPath, {
+    method: 'POST',
+    csrfToken,
+    body: {
+      ...metadata,
+      uploadedImage: {
+        publicId: upload.publicId,
+        timestamp: upload.timestamp,
+        signature: upload.signature,
+        context: upload.context,
+      },
+    },
+  })
+}

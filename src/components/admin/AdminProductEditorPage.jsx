@@ -7,7 +7,7 @@ import { useAdminAuth } from '../../context/useAdminAuth.js'
 import {
   adminApi,
   getAdminImageUploadErrorMessage,
-  uploadAdminImage,
+  uploadAdminImageDirect,
 } from '../../services/adminApi.js'
 
 const emptyForm = {
@@ -320,7 +320,7 @@ function ProductEditor({ id }) {
 
         const uploadedImages = []
         for (const image of draftImages) {
-          const { image: savedImage } = await uploadAdminImage(
+          const { image: savedImage } = await uploadAdminImageDirect(
             `/admin/products/${newProduct.id}/images/upload`,
             {
               file: image.file,

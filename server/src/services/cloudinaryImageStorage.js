@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { v2 as cloudinary } from 'cloudinary'
 import { fileTypeFromBuffer } from 'file-type'
@@ -9,6 +9,14 @@ const supportedImageTypes = new Map([
   ['image/jpeg', 'jpg'],
   ['image/png', 'png'],
   ['image/webp', 'webp'],
+])
+const maximumImageSize = 5 * 1024 * 1024
+const uploadAuthorizationLifetimeSeconds = 300
+const supportedImageFormats = new Map([
+  ['jpg', { extension: 'jpg', contentType: 'image/jpeg' }],
+  ['jpeg', { extension: 'jpg', contentType: 'image/jpeg' }],
+  ['png', { extension: 'png', contentType: 'image/png' }],
+  ['webp', { extension: 'webp', contentType: 'image/webp' }],
 ])
 
 const safeNetworkCodes = new Set([
@@ -187,10 +195,42 @@ function uploadToCloudinary(client, buffer, options) {
   })
 }
 
+async function responseToBuffer(response) {
+  const contentLength = Number(response.headers?.get?.('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > maximumImageSize) {
+    throw new Error('Image response exceeds the permitted size.')
+  }
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer())
+    if (buffer.length > maximumImageSize) throw new Error('Image response exceeds the permitted size.')
+    return buffer
+  }
+
+  const reader = response.body.getReader()
+  const chunks = []
+  let totalSize = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      totalSize += value.byteLength
+      if (totalSize > maximumImageSize) {
+        await reader.cancel()
+        throw new Error('Image response exceeds the permitted size.')
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, totalSize)
+}
+
 export function createCloudinaryImageStorage({
   client = cloudinary,
   credentials = config.cloudinary,
   detectFileType = fileTypeFromBuffer,
+  fetchRequest = globalThis.fetch,
 } = {}) {
   const diagnosticState = {
     sdkInitialized: false,
@@ -210,6 +250,213 @@ export function createCloudinaryImageStorage({
       secure: true,
     })
     diagnosticState.sdkInitialized = true
+  }
+
+  function getSignedUploadParameters({ folder, publicId, timestamp, context }) {
+    return {
+      timestamp,
+      folder,
+      public_id: publicId,
+      type: 'upload',
+      context,
+      overwrite: false,
+      unique_filename: false,
+      use_filename: false,
+      allowed_formats: 'jpg,png,webp',
+    }
+  }
+
+  function createDirectUploadAuthorization(companyId, folder, target) {
+    if (
+      !credentials?.cloudName ||
+      !credentials?.apiKey ||
+      !credentials?.apiSecret ||
+      typeof client?.utils?.api_sign_request !== 'function'
+    ) {
+      throw new ApiError(
+        503,
+        'IMAGE_STORAGE_UNAVAILABLE',
+        'Product image uploads are not configured on this server.',
+      )
+    }
+    if (!/^[1-9]\d{0,19}$/.test(String(companyId))) {
+      throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The company image reference is invalid.')
+    }
+    const publicId = randomUUID()
+    const timestamp = Math.floor(Date.now() / 1000)
+    const context = `company_id=${companyId}|target=${target}|upload_token=${randomUUID()}`
+    let signature
+    try {
+      signature = client.utils.api_sign_request(
+        getSignedUploadParameters({ folder, publicId, timestamp, context }),
+        credentials.apiSecret,
+      )
+    } catch (error) {
+      throw providerFailure('image-upload-authorization', error, diagnosticState)
+    }
+    return {
+      cloudName: credentials.cloudName,
+      apiKey: credentials.apiKey,
+      publicId: `${folder}/${publicId}`,
+      folder,
+      timestamp,
+      signature,
+      context,
+      type: 'upload',
+      resourceType: 'image',
+      allowedFormats: ['jpg', 'png', 'webp'],
+      overwrite: false,
+      uniqueFilename: false,
+      useFilename: false,
+    }
+  }
+
+  async function saveDirectUpload(uploadAuthorization, companyId, folder, target) {
+    if (
+      !credentials?.cloudName ||
+      !credentials?.apiKey ||
+      !credentials?.apiSecret ||
+      typeof client?.utils?.api_sign_request !== 'function' ||
+      typeof client?.api?.resource !== 'function' ||
+      typeof client?.uploader?.destroy !== 'function' ||
+      typeof fetchRequest !== 'function'
+    ) {
+      throw new ApiError(
+        503,
+        'IMAGE_STORAGE_UNAVAILABLE',
+        'Product image uploads are not configured on this server.',
+      )
+    }
+    if (typeof companyId !== 'string' || !/^[1-9]\d{0,19}$/.test(companyId)) {
+      throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The company image reference is invalid.')
+    }
+
+    const uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+    const publicIdPattern = new RegExp(`^${folder}/${uuidPattern}$`)
+    const publicId = uploadAuthorization?.publicId
+    const timestamp = uploadAuthorization?.timestamp
+    const contextPattern = new RegExp(
+      `^company_id=${companyId}\\|target=${target}\\|upload_token=${uuidPattern}$`,
+    )
+    if (
+      typeof publicId !== 'string' ||
+      !publicIdPattern.test(publicId) ||
+      !Number.isSafeInteger(timestamp) ||
+      timestamp > Math.floor(Date.now() / 1000) + 30 ||
+      timestamp < Math.floor(Date.now() / 1000) - uploadAuthorizationLifetimeSeconds ||
+      typeof uploadAuthorization?.context !== 'string' ||
+      !contextPattern.test(uploadAuthorization.context) ||
+      typeof uploadAuthorization?.signature !== 'string' ||
+      !/^[0-9a-f]{40}$/i.test(uploadAuthorization.signature)
+    ) {
+      throw new ApiError(400, 'INVALID_IMAGE_FILE', 'The image upload authorization is invalid or expired.')
+    }
+
+    const params = getSignedUploadParameters({
+      folder,
+      publicId: publicId.slice(folder.length + 1),
+      timestamp,
+      context: uploadAuthorization.context,
+    })
+    let expectedSignature
+    try {
+      expectedSignature = client.utils.api_sign_request(params, credentials.apiSecret)
+    } catch (error) {
+      throw providerFailure('image-upload-verification', error, diagnosticState)
+    }
+    const providedSignature = Buffer.from(uploadAuthorization.signature, 'hex')
+    const expectedSignatureBuffer = Buffer.from(expectedSignature, 'hex')
+    if (
+      providedSignature.length !== expectedSignatureBuffer.length ||
+      !timingSafeEqual(providedSignature, expectedSignatureBuffer)
+    ) {
+      throw new ApiError(400, 'INVALID_IMAGE_FILE', 'The image upload authorization is invalid or expired.')
+    }
+
+    try {
+      const resource = await client.api.resource(publicId, {
+        resource_type: 'image',
+        type: 'upload',
+      })
+      const format = supportedImageFormats.get(resource?.format)
+      const secureUrl = typeof resource?.secure_url === 'string'
+        ? new URL(resource.secure_url)
+        : null
+      const expectedPath = `${folder}/${publicId.slice(folder.length + 1)}.${format?.extension}`
+      if (
+        resource?.public_id !== publicId ||
+        resource?.resource_type !== 'image' ||
+        resource?.type !== 'upload' ||
+        !format ||
+        !Number.isSafeInteger(resource.bytes) ||
+        resource.bytes < 1 ||
+        resource.bytes > maximumImageSize ||
+        !secureUrl ||
+        secureUrl.protocol !== 'https:' ||
+        secureUrl.hostname !== 'res.cloudinary.com' ||
+        secureUrl.username ||
+        secureUrl.password ||
+        secureUrl.search ||
+        secureUrl.hash
+      ) {
+        throw new ApiError(400, 'INVALID_IMAGE_FILE', 'Upload a valid JPEG, PNG, or WebP image file.')
+      }
+      const segments = secureUrl.pathname.split('/').filter(Boolean)
+      if (
+        segments[0] !== credentials.cloudName ||
+        segments[1] !== 'image' ||
+        segments[2] !== 'upload'
+      ) {
+        throw new ApiError(400, 'INVALID_IMAGE_FILE', 'Upload a valid JPEG, PNG, or WebP image file.')
+      }
+      const assetPath = segments.slice(3)
+      if (/^v\d+$/.test(assetPath[0] ?? '')) assetPath.shift()
+      if (assetPath.join('/') !== expectedPath) {
+        throw new ApiError(400, 'INVALID_IMAGE_FILE', 'Upload a valid JPEG, PNG, or WebP image file.')
+      }
+
+      const response = await fetchRequest(secureUrl.href, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(15000),
+      })
+      if (!response.ok) throw new Error('Cloudinary image could not be verified.')
+      const buffer = await responseToBuffer(response)
+      let detectedType
+      try {
+        detectedType = await detectFileType(buffer)
+      } catch {
+        throw new ApiError(400, 'INVALID_IMAGE_FILE', 'Upload a valid JPEG, PNG, or WebP image file.')
+      }
+      if (
+        buffer.length !== resource.bytes ||
+        detectedType?.mime !== format.contentType ||
+        detectedType?.ext !== format.extension
+      ) {
+        throw new ApiError(400, 'INVALID_IMAGE_FILE', 'Upload a valid JPEG, PNG, or WebP image file.')
+      }
+      return {
+        url: secureUrl.href,
+        storageProvider: 'cloudinary',
+        storagePublicId: publicId,
+        format: format.extension,
+        bytes: buffer.length,
+        width: Number.isSafeInteger(resource.width) && resource.width > 0 ? resource.width : null,
+        height: Number.isSafeInteger(resource.height) && resource.height > 0 ? resource.height : null,
+      }
+    } catch (error) {
+      try {
+        await client.uploader.destroy(publicId, {
+          resource_type: 'image',
+          type: 'upload',
+          invalidate: true,
+        })
+      } catch (cleanupError) {
+        const code = safeProviderCode(cleanupError) ?? 'IMAGE_CLEANUP_FAILED'
+        console.error('Cloudinary cleanup failed after direct image verification.', { code })
+      }
+      if (error instanceof ApiError) throw error
+      throw providerFailure('image-upload-verification', error, diagnosticState)
+    }
   }
 
   return {
@@ -300,6 +547,46 @@ export function createCloudinaryImageStorage({
       } catch {
         return false
       }
+    },
+
+    createProductUploadAuthorization(companyId, productId) {
+      if (!/^[1-9]\d{0,19}$/.test(String(productId))) {
+        throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The product image reference is invalid.')
+      }
+      const folder = `rivelune/products/${productId}`
+      return createDirectUploadAuthorization(companyId, folder, `product:${productId}`)
+    },
+
+    createBrandUploadAuthorization(companyId, brandType) {
+      if (!['logo', 'favicon'].includes(brandType)) {
+        throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The company image reference is invalid.')
+      }
+      const folder = `rivelune/companies/${companyId}`
+      return createDirectUploadAuthorization(companyId, folder, `brand:${brandType}`)
+    },
+
+    async saveUploadedProductImage(uploadAuthorization, companyId, productId) {
+      if (!/^[1-9]\d{0,19}$/.test(String(productId))) {
+        throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The product image reference is invalid.')
+      }
+      return saveDirectUpload(
+        uploadAuthorization,
+        String(companyId),
+        `rivelune/products/${productId}`,
+        `product:${productId}`,
+      )
+    },
+
+    async saveUploadedBrandImage(uploadAuthorization, companyId, brandType) {
+      if (!['logo', 'favicon'].includes(brandType)) {
+        throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The company image reference is invalid.')
+      }
+      return saveDirectUpload(
+        uploadAuthorization,
+        String(companyId),
+        `rivelune/companies/${companyId}`,
+        `brand:${brandType}`,
+      )
     },
 
     async upload(file, productId) {

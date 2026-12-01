@@ -3,7 +3,7 @@ import { useAdminAuth } from '../../context/useAdminAuth.js'
 import {
   adminApi,
   getAdminImageUploadErrorMessage,
-  uploadAdminImage,
+  uploadAdminImageDirect,
 } from '../../services/adminApi.js'
 
 function AdminProductImages({ product, onRefresh }) {
@@ -82,7 +82,7 @@ function AdminProductImages({ product, onRefresh }) {
       try {
         for (let index = 0; index < selectedFiles.length; index += 1) {
           setUploadProgress({ index, total: selectedFiles.length, percent: 0 })
-          const response = await uploadAdminImage(`/admin/products/${product.id}/images/upload`, {
+          const response = await uploadAdminImageDirect(`/admin/products/${product.id}/images/upload`, {
             file: selectedFiles[index],
             altText,
             colorId: colorIdRef.current,

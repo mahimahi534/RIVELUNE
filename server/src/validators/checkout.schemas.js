@@ -84,12 +84,28 @@ export const trackOrderSchema = {
   }).strict(),
 }
 
+export const paymentProofUploadAuthorizationSchema = {
+  body: z.object({
+    orderNumber: z.string().trim().min(8).max(50).regex(/^RL-[A-Z0-9-]+$/i),
+    phone: guestPhoneSchema,
+  }).strict(),
+}
+
 export const paymentProofSchema = {
   body: z.object({
     orderNumber: z.string().trim().min(8).max(50).regex(/^RL-[A-Z0-9-]+$/i),
     phone: guestPhoneSchema,
     transactionReference: z.string().trim().min(3).max(120)
       .regex(/^[A-Za-z0-9][A-Za-z0-9 ._/-]*$/, 'Enter a valid transaction reference.'),
+    uploadedReceipt: z.object({
+      publicId: z.string().max(100).regex(
+        /^rivelune\/payment-receipts\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      ),
+      timestamp: z.number().int(),
+      signature: z.string().regex(/^[0-9a-f]{40}$/i),
+      context: z.string().max(100),
+      originalFilename: z.string().max(1024),
+    }).strict(),
   }).strict(),
 }
 

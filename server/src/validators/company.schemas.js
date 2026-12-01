@@ -99,6 +99,20 @@ export const companyUploadSchema = {
   }).strict(),
 }
 
+export const companyUploadCompleteSchema = {
+  body: z.object({
+    brandType: z.enum(['logo', 'favicon']),
+    uploadedImage: z.object({
+      publicId: z.string().max(240).regex(
+        /^rivelune\/(?:products|companies)\/[1-9]\d{0,19}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      ),
+      timestamp: z.number().int(),
+      signature: z.string().regex(/^[0-9a-f]{40}$/i),
+      context: z.string().max(180),
+    }).strict(),
+  }).strict(),
+}
+
 export const platformCompanyIdSchema = {
   params: z.object({ id }).strict(),
 }

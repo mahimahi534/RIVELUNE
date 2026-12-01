@@ -187,6 +187,26 @@ export const adminImageUploadSchema = {
   ),
 }
 
+export const adminImageUploadCompleteSchema = {
+  params: z.object({ id }).strict(),
+  body: z.object({
+    altText: z.string().trim().max(255).optional(),
+    colorId: id.optional(),
+    colorName: z.string().trim().min(1).max(80).optional(),
+    uploadedImage: z.object({
+      publicId: z.string().max(240).regex(
+        /^rivelune\/(?:products|companies)\/[1-9]\d{0,19}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      ),
+      timestamp: z.number().int(),
+      signature: z.string().regex(/^[0-9a-f]{40}$/i),
+      context: z.string().max(180),
+    }).strict(),
+  }).strict().refine(
+    ({ colorId, colorName }) => !(colorId && colorName),
+    'Provide a colour ID or legacy colour name, not both.',
+  ),
+}
+
 export const adminImageOrderSchema = {
   params: z.object({ id }).strict(),
   body: z.object({

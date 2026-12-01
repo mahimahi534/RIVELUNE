@@ -7,6 +7,7 @@ import {
   getCloudinaryDiagnostics,
   runCloudinaryAuthenticationCheck,
   uploadAdminImage,
+  uploadAdminImageDirect,
 } from '../src/services/adminApi.js'
 
 test('admin API includes same-origin cookies and the CSRF header', async () => {
@@ -320,4 +321,169 @@ test('admin image upload reports network failures without hiding their category'
       error.code === 'NETWORK_ERROR' &&
       /could not be reached/i.test(error.message),
   )
+})
+
+test('direct product image upload uses scoped auth, sends progress to Cloudinary, and finalizes metadata', async () => {
+  const upload = {
+    cloudName: 'rivelune-test',
+    apiKey: 'public-api-key',
+    publicId: 'rivelune/products/10/123e4567-e89b-42d3-a456-426614174000',
+    folder: 'rivelune/products/10',
+    timestamp: 1800000000,
+    signature: 'a'.repeat(40),
+    context: 'company_id=1|target=product:10|upload_token=123e4567-e89b-42d3-a456-426614174000',
+    type: 'upload',
+    allowedFormats: ['jpg', 'png', 'webp'],
+    overwrite: false,
+    uniqueFilename: false,
+    useFilename: false,
+  }
+  const apiRequests = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url, options) => {
+    apiRequests.push({ url: String(url), options })
+    if (String(url).endsWith('/images/upload-authorization')) {
+      return new Response(JSON.stringify({ upload }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    assert.ok(String(url).endsWith('/images/upload-complete'))
+    assert.equal(options.headers['X-CSRF-Token'], 'csrf-token')
+    assert.deepEqual(JSON.parse(options.body), {
+      altText: 'Sample image',
+      colorId: '4',
+      uploadedImage: {
+        publicId: upload.publicId,
+        timestamp: upload.timestamp,
+        signature: upload.signature,
+        context: upload.context,
+      },
+    })
+    return new Response(JSON.stringify({ image: { id: '21' } }), {
+      status: 201,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  const uploadEvents = new Map()
+  const requestEvents = new Map()
+  let cloudinaryRequest
+  const xhr = {
+    upload: {
+      addEventListener(name, callback) {
+        uploadEvents.set(name, callback)
+      },
+    },
+    addEventListener(name, callback) {
+      requestEvents.set(name, callback)
+    },
+    open(method, url) {
+      this.method = method
+      this.url = url
+    },
+    send(body) {
+      cloudinaryRequest = { method: this.method, url: this.url, body }
+      uploadEvents.get('progress')({ lengthComputable: true, loaded: 100, total: 100 })
+      this.status = 200
+      requestEvents.get('load')()
+    },
+  }
+  const file = new Blob(['image bytes'], { type: 'image/png' })
+  Object.defineProperty(file, 'name', { value: 'sample.png' })
+  const progressValues = []
+
+  try {
+    const result = await uploadAdminImageDirect('/admin/products/10/images/upload', {
+      file,
+      altText: 'Sample image',
+      colorId: '4',
+      csrfToken: 'csrf-token',
+      onProgress: (progress) => progressValues.push(progress),
+      xhrFactory: () => xhr,
+    })
+    assert.deepEqual(result, { image: { id: '21' } })
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+
+  assert.equal(apiRequests.length, 2)
+  assert.equal(cloudinaryRequest.method, 'POST')
+  assert.match(cloudinaryRequest.url, /api\.cloudinary\.com\/v1_1\/rivelune-test\/image\/upload$/)
+  assert.equal(cloudinaryRequest.body.get('api_key'), upload.apiKey)
+  assert.equal(cloudinaryRequest.body.get('type'), 'upload')
+  assert.equal(cloudinaryRequest.body.get('public_id'), upload.publicId.split('/').pop())
+  assert.equal(cloudinaryRequest.body.has('api_secret'), false)
+  assert.deepEqual(progressValues, [100])
+})
+
+test('direct brand image upload uses the company brand authorization and completion routes', async () => {
+  const upload = {
+    cloudName: 'rivelune-test',
+    apiKey: 'public-api-key',
+    publicId: 'rivelune/companies/7/123e4567-e89b-42d3-a456-426614174000',
+    folder: 'rivelune/companies/7',
+    timestamp: 1800000000,
+    signature: 'a'.repeat(40),
+    context: 'company_id=7|target=brand:logo|upload_token=123e4567-e89b-42d3-a456-426614174000',
+    type: 'upload',
+    allowedFormats: ['jpg', 'png', 'webp'],
+    overwrite: false,
+    uniqueFilename: false,
+    useFilename: false,
+  }
+  const apiPaths = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url, options) => {
+    apiPaths.push(String(url))
+    if (apiPaths.length === 1) {
+      assert.deepEqual(JSON.parse(options.body), { brandType: 'logo' })
+      return new Response(JSON.stringify({ upload }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    assert.ok(String(url).endsWith('/brand-image/upload-complete'))
+    assert.deepEqual(JSON.parse(options.body), {
+      brandType: 'logo',
+      uploadedImage: {
+        publicId: upload.publicId,
+        timestamp: upload.timestamp,
+        signature: upload.signature,
+        context: upload.context,
+      },
+    })
+    return new Response(JSON.stringify({ company: { logoUrl: 'https://res.cloudinary.com/test/logo.png' } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+  const xhrEvents = new Map()
+  const xhr = {
+    upload: { addEventListener() {} },
+    addEventListener(name, callback) { xhrEvents.set(name, callback) },
+    open(_method, url) { this.url = url },
+    send() {
+      this.status = 200
+      xhrEvents.get('load')()
+    },
+  }
+  const file = new Blob(['image bytes'], { type: 'image/png' })
+  Object.defineProperty(file, 'name', { value: 'logo.png' })
+
+  try {
+    const result = await uploadAdminImageDirect('/admin/company/brand-image', {
+      file,
+      brandType: 'logo',
+      csrfToken: 'csrf-token',
+      xhrFactory: () => xhr,
+    })
+    assert.equal(result.company.logoUrl, 'https://res.cloudinary.com/test/logo.png')
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+
+  assert.ok(apiPaths[0].endsWith('/brand-image/upload-authorization'))
+  assert.ok(apiPaths[1].endsWith('/brand-image/upload-complete'))
+  assert.match(xhr.url, /api\.cloudinary\.com\/v1_1\/rivelune-test\/image\/upload$/)
 })

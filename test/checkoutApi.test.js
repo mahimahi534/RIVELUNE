@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { getCheckoutQuote, placeGuestOrder } from '../src/services/checkoutApi.js'
+import {
+  getCheckoutQuote,
+  placeGuestOrder,
+  submitGuestPaymentProof,
+} from '../src/services/checkoutApi.js'
 import { canSubmitCheckout, getCheckoutQuoteView } from '../src/data/checkoutQuoteState.js'
 
 async function withFetch(fetchImpl, callback) {
@@ -81,6 +85,112 @@ test('checkout API returns the server-calculated quote without changing its tota
   }, async () => {
     assert.deepEqual(await getCheckoutQuote({ items: [] }), quote)
   })
+})
+
+test('payment receipt submission uploads directly to authenticated Cloudinary and finalizes by metadata', async () => {
+  const upload = {
+    cloudName: 'rivelune-test',
+    apiKey: 'public-api-key',
+    publicId: 'rivelune/payment-receipts/123e4567-e89b-42d3-a456-426614174000',
+    folder: 'rivelune/payment-receipts',
+    timestamp: 1800000000,
+    signature: 'a'.repeat(40),
+    context: 'payment_id=8|upload_token=123e4567-e89b-42d3-a456-426614174000',
+    type: 'authenticated',
+    allowedFormats: ['jpg', 'png', 'webp'],
+    overwrite: false,
+    uniqueFilename: false,
+    useFilename: false,
+  }
+  const file = new Blob(['image bytes'], { type: 'image/png' })
+  Object.defineProperty(file, 'name', { value: 'transfer.png' })
+  const calls = []
+
+  await withFetch(async (url, options) => {
+    calls.push({ url: String(url), options })
+    if (String(url).endsWith('/orders/payment-proof/upload-authorization')) {
+      return new Response(JSON.stringify({ upload }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (String(url).includes('api.cloudinary.com')) {
+      assert.match(url, /\/image\/upload$/)
+      assert.equal(options.method, 'POST')
+      assert.equal('credentials' in options, false)
+      const form = options.body
+      assert.equal(form.get('api_key'), upload.apiKey)
+      assert.equal(form.get('signature'), upload.signature)
+      assert.equal(form.get('type'), 'authenticated')
+      assert.equal(form.get('public_id'), upload.publicId.split('/').pop())
+      assert.equal(form.get('folder'), upload.folder)
+      assert.equal(form.has('api_secret'), false)
+      return new Response('{"secure_url":"must-not-be-forwarded"}', { status: 200 })
+    }
+    assert.ok(String(url).endsWith('/orders/payment-proof'))
+    const body = JSON.parse(options.body)
+    assert.deepEqual(body.uploadedReceipt, {
+      publicId: upload.publicId,
+      timestamp: upload.timestamp,
+      signature: upload.signature,
+      context: upload.context,
+      originalFilename: 'transfer.png',
+    })
+    assert.equal(JSON.stringify(body).includes('must-not-be-forwarded'), false)
+    return new Response(JSON.stringify({
+      payment: { submitted: true, paymentStatus: 'pending' },
+    }), {
+      status: 201,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }, async () => {
+    const result = await submitGuestPaymentProof({
+      orderNumber: 'RL-20261124-ABCDEF0123456789ABCD',
+      phone: '03001234567',
+      transactionReference: 'EP-20261124-884221',
+    }, file)
+    assert.deepEqual(result, { submitted: true, paymentStatus: 'pending' })
+  })
+
+  assert.equal(calls.length, 3)
+})
+
+test('failed direct receipt uploads do not submit payment proof metadata', async () => {
+  const upload = {
+    cloudName: 'rivelune-test',
+    apiKey: 'public-api-key',
+    publicId: 'rivelune/payment-receipts/123e4567-e89b-42d3-a456-426614174000',
+    folder: 'rivelune/payment-receipts',
+    timestamp: 1800000000,
+    signature: 'a'.repeat(40),
+    context: 'payment_id=8|upload_token=123e4567-e89b-42d3-a456-426614174000',
+    type: 'authenticated',
+    allowedFormats: ['jpg', 'png', 'webp'],
+  }
+  const file = new Blob(['image bytes'], { type: 'image/png' })
+  Object.defineProperty(file, 'name', { value: 'transfer.png' })
+  const calls = []
+
+  await withFetch(async (url) => {
+    calls.push(String(url))
+    if (calls.length === 1) {
+      return new Response(JSON.stringify({ upload }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return new Response('provider error', { status: 400 })
+  }, async () => {
+    await assert.rejects(
+      submitGuestPaymentProof({
+        orderNumber: 'RL-20261124-ABCDEF0123456789ABCD',
+        phone: '03001234567',
+        transactionReference: 'EP-20261124-884221',
+      }, file),
+      { code: 'RECEIPT_UPLOAD_FAILED' },
+    )
+  })
+  assert.equal(calls.length, 2)
 })
 
 test('checkout quote state represents loading, success, failure, and null responses safely', () => {

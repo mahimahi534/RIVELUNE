@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtemp, rm } from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
 import test from 'node:test'
+import { fileTypeFromBuffer } from 'file-type'
 import { createApp } from '../src/app.js'
 import { createPaymentsService } from '../src/services/payments.service.js'
-import { createPrivatePaymentReceiptStorage } from '../src/services/privatePaymentReceiptStorage.js'
 
 const origin = 'http://localhost:5173'
 const receiptBytes = Buffer.from(
@@ -14,14 +12,74 @@ const receiptBytes = Buffer.from(
   'hex',
 )
 
-async function withTemporaryStorage(callback) {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'rivelune-payment-receipts-'))
-  const storage = createPrivatePaymentReceiptStorage({ directory })
-  try {
-    await callback({ directory, storage })
-  } finally {
-    await rm(directory, { recursive: true, force: true })
+async function withMockReceiptStorage(callback) {
+  const receipts = new Map()
+  function createMetadata(storageKey, originalFilename) {
+    return {
+      storageKey,
+      contentType: 'image/png',
+      sizeBytes: receiptBytes.length,
+      sha256: createHash('sha256').update(receiptBytes).digest('hex'),
+      originalFilename,
+    }
   }
+  const storage = {
+    async save(file) {
+      const detectedType = await fileTypeFromBuffer(file.buffer)
+      if (!detectedType || detectedType.mime !== file.mimetype) {
+        throw Object.assign(new Error('Invalid payment receipt.'), {
+          statusCode: 400,
+          code: 'INVALID_PAYMENT_RECEIPT',
+        })
+      }
+      const storageKey = `${randomUUID()}.png`
+      const result = createMetadata(
+        storageKey,
+        file.originalname.replace(/\\/g, '/').split('/').pop(),
+      )
+      receipts.set(storageKey, Buffer.from(file.buffer))
+      return result
+    },
+    createUploadAuthorization(paymentId) {
+      const uuid = randomUUID()
+      return {
+        cloudName: 'rivelune-test',
+        apiKey: 'test-key',
+        publicId: `rivelune/payment-receipts/${uuid}`,
+        folder: 'rivelune/payment-receipts',
+        timestamp: Math.floor(Date.now() / 1000),
+        signature: 'a'.repeat(40),
+        context: `payment_id=${paymentId}|upload_token=${randomUUID()}`,
+        type: 'authenticated',
+        resourceType: 'image',
+        allowedFormats: ['jpg', 'png', 'webp'],
+        overwrite: false,
+        uniqueFilename: false,
+        useFilename: false,
+      }
+    },
+    async saveUploaded(uploadAuthorization) {
+      const uuid = uploadAuthorization.publicId.split('/').pop()
+      const storageKey = `${uuid}.png`
+      const result = createMetadata(storageKey, uploadAuthorization.originalFilename)
+      receipts.set(storageKey, Buffer.from(receiptBytes))
+      return result
+    },
+    async read(storageKey) {
+      const receipt = receipts.get(storageKey)
+      if (!receipt) {
+        const error = new Error('Payment receipt was not found.')
+        error.code = 'PAYMENT_RECEIPT_NOT_FOUND'
+        error.statusCode = 404
+        throw error
+      }
+      return receipt
+    },
+    async delete(storageKey) {
+      receipts.delete(storageKey)
+    },
+  }
+  await callback({ storage })
 }
 
 function createPaymentPool({
@@ -35,6 +93,7 @@ function createPaymentPool({
   settingsRows = [],
   failHistoryInsert = false,
   duplicateTransactionReference = false,
+  failCommitAfterPersist = false,
 } = {}) {
   const state = {
     payment: {
@@ -77,6 +136,13 @@ function createPaymentPool({
       }] : [], []]
     }
     if (sql.startsWith('SELECT id') && sql.includes('FROM payment_receipts')) {
+      if (sql.includes('storage_key = $1')) {
+        return [
+          state.receipts.filter((receipt) => receipt.storage_key === String(values[0]))
+            .map((receipt) => ({ id: receipt.id })),
+          [],
+        ]
+      }
       return [
         state.receipts.filter((receipt) => receipt.payment_id === String(values[0]))
           .map((receipt) => ({ id: receipt.id })),
@@ -84,7 +150,7 @@ function createPaymentPool({
       ]
     }
     if (sql.startsWith('INSERT INTO payment_receipts')) {
-      assert.match(sql, /VALUES \(\$1, 'private_local', \$2, \$3, \$4, \$5, \$6\)\s+RETURNING id/i)
+      assert.match(sql, /VALUES \(\$1, 'private_object', \$2, \$3, \$4, \$5, \$6\)\s+RETURNING id/i)
       const receipt = {
         id: String(state.nextReceiptId++),
         payment_id: String(values[0]),
@@ -184,6 +250,7 @@ function createPaymentPool({
         },
         async commit() {
           snapshot = null
+          if (failCommitAfterPersist) throw new Error('database connection lost after commit')
         },
         async rollback() {
           if (snapshot) {
@@ -215,32 +282,10 @@ async function withServer(pool, receiptStorage, callback) {
   }
 }
 
-function proofForm({ file = receiptBytes, type = 'image/png', filename = 'transfer.png' } = {}) {
-  const form = new FormData()
-  form.set('orderNumber', 'RL-20261124-ABCDEF0123456789ABCD')
-  form.set('phone', '03001234567')
-  form.set('transactionReference', 'EP-20261124-884221')
-  form.set('receipt', new Blob([file], { type }), filename)
-  return form
+const proofDetails = {
+  orderNumber: 'RL-20261124-ABCDEF0123456789ABCD',
+  phone: '03001234567',
 }
-
-test('private payment receipt storage verifies image bytes and keeps keys private', async () => {
-  await withTemporaryStorage(async ({ storage }) => {
-    const saved = await storage.save({
-      buffer: receiptBytes,
-      size: receiptBytes.length,
-      mimetype: 'image/png',
-      originalname: '..\\transfer.png',
-    })
-    assert.match(saved.storageKey, /^[0-9a-f-]{36}\.png$/i)
-    assert.equal(saved.contentType, 'image/png')
-    assert.equal(saved.originalFilename, 'transfer.png')
-    assert.deepEqual(await storage.read(saved.storageKey), receiptBytes)
-    await assert.rejects(storage.read('..\\transfer.png'), { code: 'PAYMENT_RECEIPT_NOT_FOUND' })
-    await storage.delete(saved.storageKey)
-    await assert.rejects(storage.read(saved.storageKey), { code: 'PAYMENT_RECEIPT_NOT_FOUND' })
-  })
-})
 
 test('payment settings map PostgreSQL booleans without numeric coercion', async () => {
   const pool = createPaymentPool({
@@ -321,13 +366,19 @@ test('payment submission listing validates totals and receipt sizes and binds pa
   })
 })
 
-test('receipt database failures roll back and remove saved private files', async (t) => {
+test('receipt finalization cleans unregistered assets but preserves assets retained by a commit', async (t) => {
   for (const scenario of [
     { name: 'transaction reference unique violation', options: { duplicateTransactionReference: true }, expectedCode: 'PAYMENT_REFERENCE_ALREADY_USED' },
     { name: 'history write failure', options: { failHistoryInsert: true }, expectedCode: undefined },
+    {
+      name: 'connection loss after a committed transaction',
+      options: { failCommitAfterPersist: true },
+      expectedCommitError: true,
+      expectedPersisted: true,
+    },
   ]) {
     await t.test(scenario.name, async () => {
-      await withTemporaryStorage(async ({ storage }) => {
+      await withMockReceiptStorage(async ({ storage }) => {
         const pool = createPaymentPool(scenario.options)
         const deletedKeys = []
         const receiptStorage = {
@@ -356,20 +407,26 @@ test('receipt database failures roll back and remove saved private files', async
           }, '1'),
           scenario.expectedCode
             ? { code: scenario.expectedCode }
-            : /payment history insert failed/,
+            : scenario.expectedCommitError
+              ? /database connection lost after commit/
+              : /payment history insert failed/,
         )
-        assert.equal(pool.state.receipts.length, 0)
+        assert.equal(pool.state.receipts.length, scenario.expectedPersisted ? 1 : 0)
         assert.equal(pool.state.payment.status, 'pending')
-        assert.equal(pool.state.history.length, 0)
-        assert.equal(deletedKeys.length, 1)
-        await assert.rejects(storage.read(deletedKeys[0]), { code: 'PAYMENT_RECEIPT_NOT_FOUND' })
+        assert.equal(pool.state.history.length, scenario.expectedPersisted ? 1 : 0)
+        assert.equal(deletedKeys.length, scenario.expectedPersisted ? 0 : 1)
+        if (scenario.expectedPersisted) {
+          assert.ok(await storage.read(pool.state.receipts[0].storage_key))
+        } else {
+          await assert.rejects(storage.read(deletedKeys[0]), { code: 'PAYMENT_RECEIPT_NOT_FOUND' })
+        }
       })
     })
   }
 })
 
-test('customer receipt endpoint stores one verified proof and rejects duplicates and invalid uploads', async () => {
-  await withTemporaryStorage(async ({ storage }) => {
+test('customer receipt endpoints authorize Cloudinary uploads and reject invalid or duplicate proofs', async () => {
+  await withMockReceiptStorage(async ({ storage }) => {
     const pool = createPaymentPool()
     await withServer(pool, storage, async (baseUrl) => {
       const unauthorizedReceiptView = await fetch(
@@ -377,19 +434,49 @@ test('customer receipt endpoint stores one verified proof and rejects duplicates
       )
       assert.equal(unauthorizedReceiptView.status, 401)
 
+      const uploadAuthorizationResponse = await fetch(
+        `${baseUrl}/api/orders/payment-proof/upload-authorization`,
+        {
+          method: 'POST',
+          headers: { Origin: origin, 'Content-Type': 'application/json' },
+          body: JSON.stringify(proofDetails),
+        },
+      )
+      assert.equal(uploadAuthorizationResponse.status, 200)
+      const uploadAuthorization = (await uploadAuthorizationResponse.json()).upload
+      assert.equal(uploadAuthorization.type, 'authenticated')
+      assert.equal('apiSecret' in uploadAuthorization, false)
+
+      const submissionBody = {
+        ...proofDetails,
+        transactionReference: 'EP-20261124-884221',
+        uploadedReceipt: {
+          publicId: uploadAuthorization.publicId,
+          timestamp: uploadAuthorization.timestamp,
+          signature: 'invalid',
+          context: uploadAuthorization.context,
+          originalFilename: 'transfer.png',
+        },
+      }
       const invalid = await fetch(`${baseUrl}/api/orders/payment-proof`, {
         method: 'POST',
-        headers: { Origin: origin },
-        body: proofForm({ file: Buffer.from('not an image') }),
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify(submissionBody),
       })
       assert.equal(invalid.status, 400)
-      assert.equal((await invalid.json()).error.code, 'INVALID_PAYMENT_RECEIPT')
+      assert.equal((await invalid.json()).error.code, 'VALIDATION_ERROR')
       assert.equal(pool.state.receipts.length, 0)
 
       const submitted = await fetch(`${baseUrl}/api/orders/payment-proof`, {
         method: 'POST',
-        headers: { Origin: origin },
-        body: proofForm(),
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...submissionBody,
+          uploadedReceipt: {
+            ...submissionBody.uploadedReceipt,
+            signature: uploadAuthorization.signature,
+          },
+        }),
       })
       assert.equal(submitted.status, 201, await submitted.clone().text())
       assert.equal((await submitted.json()).payment.paymentStatus, 'pending')
@@ -398,18 +485,22 @@ test('customer receipt endpoint stores one verified proof and rejects duplicates
 
       const duplicate = await fetch(`${baseUrl}/api/orders/payment-proof`, {
         method: 'POST',
-        headers: { Origin: origin },
-        body: proofForm(),
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...submissionBody,
+          uploadedReceipt: {
+            ...submissionBody.uploadedReceipt,
+            signature: uploadAuthorization.signature,
+          },
+        }),
       })
       assert.equal(duplicate.status, 409)
       assert.equal((await duplicate.json()).error.code, 'PAYMENT_PROOF_ALREADY_SUBMITTED')
 
-      const wrongPhone = proofForm()
-      wrongPhone.set('phone', '03009999999')
-      const mismatch = await fetch(`${baseUrl}/api/orders/payment-proof`, {
+      const mismatch = await fetch(`${baseUrl}/api/orders/payment-proof/upload-authorization`, {
         method: 'POST',
-        headers: { Origin: origin },
-        body: wrongPhone,
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...proofDetails, phone: '03009999999' }),
       })
       assert.equal(mismatch.status, 404)
       assert.equal(pool.state.receipts.length, 1)
@@ -417,24 +508,17 @@ test('customer receipt endpoint stores one verified proof and rejects duplicates
   })
 })
 
-test('oversized receipts and disallowed upload origins are rejected', async () => {
-  await withTemporaryStorage(async ({ storage }) => {
+test('disallowed origins cannot request payment receipt upload authorization', async () => {
+  await withMockReceiptStorage(async ({ storage }) => {
     const pool = createPaymentPool()
     await withServer(pool, storage, async (baseUrl) => {
-      const oversizedBytes = Buffer.alloc(5 * 1024 * 1024 + 1)
-      receiptBytes.copy(oversizedBytes)
-      const oversized = await fetch(`${baseUrl}/api/orders/payment-proof`, {
+      const denied = await fetch(`${baseUrl}/api/orders/payment-proof/upload-authorization`, {
         method: 'POST',
-        headers: { Origin: origin },
-        body: proofForm({ file: oversizedBytes }),
-      })
-      assert.equal(oversized.status, 413)
-      assert.equal((await oversized.json()).error.code, 'PAYMENT_RECEIPT_TOO_LARGE')
-
-      const denied = await fetch(`${baseUrl}/api/orders/payment-proof`, {
-        method: 'POST',
-        headers: { Origin: 'https://not-rivelune.example' },
-        body: proofForm(),
+        headers: {
+          Origin: 'https://not-rivelune.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(proofDetails),
       })
       assert.equal(denied.status, 403)
       assert.equal(pool.state.receipts.length, 0)
@@ -443,7 +527,7 @@ test('oversized receipts and disallowed upload origins are rejected', async () =
 })
 
 test('administrators can approve or reject pending wallet transfers with history and audits', async () => {
-  await withTemporaryStorage(async ({ storage }) => {
+  await withMockReceiptStorage(async ({ storage }) => {
     const approvedPool = createPaymentPool()
     const approvedService = createPaymentsService(approvedPool, storage)
     const admin = { id: '3', role: 'owner', companyId: '1' }

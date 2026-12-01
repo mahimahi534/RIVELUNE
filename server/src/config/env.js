@@ -1,5 +1,4 @@
 import { config as loadDotEnv } from 'dotenv'
-import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import { parseDatabaseConfig } from './databaseConfig.js'
@@ -53,7 +52,6 @@ const environmentSchema = z.object({
     .toLowerCase()
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
     .default('rivelune'),
-  PRIVATE_PAYMENT_RECEIPT_DIR: z.string().trim().min(1).optional(),
 })
 
 const parsedEnvironment = environmentSchema.safeParse(process.env)
@@ -96,17 +94,6 @@ if (
   throw new Error('STOREFRONT_ROOT_DOMAIN must be a valid DNS hostname.')
 }
 
-if (parsed.NODE_ENV === 'production' && !parsed.PRIVATE_PAYMENT_RECEIPT_DIR) {
-  throw new Error(
-    'PRIVATE_PAYMENT_RECEIPT_DIR must be an absolute private directory in production.',
-  )
-}
-
-if (parsed.NODE_ENV === 'production' && parsed.PRIVATE_PAYMENT_RECEIPT_DIR &&
-  !path.isAbsolute(parsed.PRIVATE_PAYMENT_RECEIPT_DIR)) {
-  throw new Error('PRIVATE_PAYMENT_RECEIPT_DIR must be absolute in production.')
-}
-
 export const config = {
   environment: parsed.NODE_ENV,
   host: parsed.HOST,
@@ -119,8 +106,4 @@ export const config = {
   defaultCompanySlug: parsed.DEFAULT_COMPANY_SLUG,
   database: parseDatabaseConfig(process.env),
   cloudinary: parseCloudinaryConfig(process.env),
-  paymentReceiptDirectory: path.resolve(
-    parsed.PRIVATE_PAYMENT_RECEIPT_DIR ??
-      fileURLToPath(new URL('../../private-data/payment-receipts/', import.meta.url)),
-  ),
 }

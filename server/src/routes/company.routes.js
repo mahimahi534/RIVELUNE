@@ -14,6 +14,7 @@ import {
   companyInvitationSchema,
   companyUpdateSchema,
   companyUploadSchema,
+  companyUploadCompleteSchema,
   invitationAcceptSchema,
   companyRegistrationSchema,
   platformCompanyCreateSchema,
@@ -60,6 +61,20 @@ export function createCompanyAdminRouter(pool, imageStorage) {
     receiveProductImage,
     validateRequest(companyUploadSchema),
     controller.uploadBrandImage,
+  )
+  router.post(
+    '/brand-image/upload-authorization',
+    requireAdminCsrf,
+    writeRole,
+    validateRequest(companyUploadSchema),
+    controller.createBrandImageUploadAuthorization,
+  )
+  router.post(
+    '/brand-image/upload-complete',
+    requireAdminCsrf,
+    writeRole,
+    validateRequest(companyUploadCompleteSchema),
+    controller.completeBrandImageUpload,
   )
   return router
 }

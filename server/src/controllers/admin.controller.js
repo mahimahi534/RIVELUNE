@@ -1,8 +1,48 @@
 import { createAdminCatalogService } from '../services/adminCatalog.service.js'
 import { ApiError } from '../utils/ApiError.js'
 
+function validateProductImageColor(product, body) {
+  if (body.colorId && !product.colors.some((color) =>
+    color.id === body.colorId && color.isActive,
+  )) {
+    throw new ApiError(400, 'INVALID_PRODUCT_COLOR', 'Choose a colour configured for this product.')
+  }
+  if (body.colorName && !product.colors.some((color) =>
+    color.name === body.colorName && color.isActive,
+  )) {
+    throw new ApiError(400, 'INVALID_PRODUCT_COLOR', 'Choose a colour configured for this product.')
+  }
+}
+
 export function createAdminController(pool, imageStorage) {
   const service = createAdminCatalogService(pool)
+
+  async function saveUploadedProductImage(request, response, metadata, product) {
+    const { body, params } = response.locals.validatedRequest
+    try {
+      const image = await service.addUploadedProductImage(
+        params.id,
+        {
+          url: metadata.url,
+          altText: body.altText || `${product.name} product image`,
+          colorId: body.colorId ?? null,
+          colorName: body.colorName || null,
+        },
+        metadata,
+        request.admin,
+      )
+      response.status(201).json({ image })
+    } catch (error) {
+      try {
+        await imageStorage.delete(metadata.storagePublicId)
+      } catch (cleanupError) {
+        console.error('Unable to clean up an unrecorded product image.', {
+          code: cleanupError?.code ?? 'IMAGE_CLEANUP_FAILED',
+        })
+      }
+      throw error
+    }
+  }
 
   return {
     async getDashboard(request, response) {
@@ -114,40 +154,47 @@ export function createAdminController(pool, imageStorage) {
     async uploadProductImage(request, response) {
       const { body, params } = response.locals.validatedRequest
       const product = await service.getProduct(params.id, request.companyId)
-      if (body.colorId && !product.colors.some((color) =>
-        color.id === body.colorId && color.isActive,
-      )) {
-        throw new ApiError(400, 'INVALID_PRODUCT_COLOR', 'Choose a colour configured for this product.')
-      }
-      if (body.colorName && !product.colors.some((color) =>
-        color.name === body.colorName && color.isActive,
-      )) {
-        throw new ApiError(400, 'INVALID_PRODUCT_COLOR', 'Choose a colour configured for this product.')
-      }
+      validateProductImageColor(product, body)
       const metadata = await imageStorage.upload(request.file, params.id)
-      try {
-        const image = await service.addUploadedProductImage(
-          params.id,
-          {
-            url: metadata.url,
-            altText: body.altText || `${product.name} product image`,
-            colorId: body.colorId ?? null,
-            colorName: body.colorName || null,
-          },
-          metadata,
-          request.admin,
+      await saveUploadedProductImage(request, response, metadata, product)
+    },
+
+    async createProductImageUploadAuthorization(request, response) {
+      const { body, params } = response.locals.validatedRequest
+      const product = await service.getProduct(params.id, request.companyId)
+      validateProductImageColor(product, body)
+      if (typeof imageStorage?.createProductUploadAuthorization !== 'function') {
+        throw new ApiError(
+          503,
+          'IMAGE_STORAGE_UNAVAILABLE',
+          'Product image uploads are not configured on this server.',
         )
-        response.status(201).json({ image })
-      } catch (error) {
-        try {
-          await imageStorage.delete(metadata.storagePublicId)
-        } catch (cleanupError) {
-          console.error('Unable to clean up an unrecorded product image.', {
-            code: cleanupError?.code ?? 'IMAGE_CLEANUP_FAILED',
-          })
-        }
-        throw error
       }
+      const upload = imageStorage.createProductUploadAuthorization(
+        request.companyId,
+        params.id,
+      )
+      response.set('Cache-Control', 'private, no-store, max-age=0')
+      response.json({ upload })
+    },
+
+    async completeProductImageUpload(request, response) {
+      const { body, params } = response.locals.validatedRequest
+      const product = await service.getProduct(params.id, request.companyId)
+      validateProductImageColor(product, body)
+      if (typeof imageStorage?.saveUploadedProductImage !== 'function') {
+        throw new ApiError(
+          503,
+          'IMAGE_STORAGE_UNAVAILABLE',
+          'Product image uploads are not configured on this server.',
+        )
+      }
+      const metadata = await imageStorage.saveUploadedProductImage(
+        body.uploadedImage,
+        request.companyId,
+        params.id,
+      )
+      await saveUploadedProductImage(request, response, metadata, product)
     },
 
     async orderProductImages(request, response) {

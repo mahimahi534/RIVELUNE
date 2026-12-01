@@ -94,51 +94,78 @@ export async function trackGuestOrder(body) {
   return order
 }
 
-export async function submitGuestPaymentProof(body, file) {
+async function uploadPrivateReceiptToCloudinary(file, upload) {
   const formData = new FormData()
-  formData.append('orderNumber', body.orderNumber)
-  formData.append('phone', body.phone)
-  formData.append('transactionReference', body.transactionReference)
-  formData.append('receipt', file, file.name)
+  formData.append('file', file, file.name)
+  formData.append('api_key', upload.apiKey)
+  formData.append('timestamp', String(upload.timestamp))
+  formData.append('signature', upload.signature)
+  formData.append('folder', upload.folder)
+  formData.append('public_id', upload.publicId.slice(upload.folder.length + 1))
+  formData.append('type', upload.type)
+  formData.append('context', upload.context)
+  formData.append('overwrite', String(upload.overwrite))
+  formData.append('unique_filename', String(upload.uniqueFilename))
+  formData.append('use_filename', String(upload.useFilename))
+  formData.append('allowed_formats', upload.allowedFormats.join(','))
 
   let response
   try {
-    response = await fetch(`${CATALOG_API_BASE_URL}/orders/payment-proof`, {
-      method: 'POST',
-      headers: { Accept: 'application/json', ...getStoreRequestHeaders() },
-      credentials: 'include',
+    response = await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(upload.cloudName)}/image/upload`,
+      {
+        method: 'POST',
       body: formData,
-    })
+      },
+    )
   } catch (error) {
-    throw new CheckoutApiError('Payment proof could not reach the store. Check your connection and try again.', {
+    throw new CheckoutApiError('The receipt upload could not reach its storage provider. Try again.', {
       code: 'NETWORK_ERROR',
       cause: error,
     })
   }
-
-  let payload
-  try {
-    payload = await response.json()
-  } catch (error) {
-    throw new CheckoutApiError('The store returned an invalid response. Please try again.', {
+  if (!response.ok) {
+    throw new CheckoutApiError('The receipt could not be uploaded. Check the image and try again.', {
       status: response.status,
-      code: 'INVALID_RESPONSE',
-      cause: error,
+      code: 'RECEIPT_UPLOAD_FAILED',
     })
   }
-  if (!response.ok) {
-    const apiError = payload?.error
-    throw new CheckoutApiError(
-      typeof apiError?.message === 'string'
-        ? apiError.message
-        : 'Payment proof could not be submitted. Please try again.',
-      {
-        status: response.status,
-        code: typeof apiError?.code === 'string' ? apiError.code : 'PAYMENT_PROOF_ERROR',
-        details: Array.isArray(apiError?.details) ? apiError.details : [],
-      },
-    )
+  await response.body?.cancel()
+}
+
+export async function submitGuestPaymentProof(body, file) {
+  const authorizationPayload = await post('/orders/payment-proof/upload-authorization', {
+    orderNumber: body.orderNumber,
+    phone: body.phone,
+  })
+  const upload = authorizationPayload?.upload
+  if (
+    typeof upload?.cloudName !== 'string' ||
+    typeof upload.apiKey !== 'string' ||
+    typeof upload.publicId !== 'string' ||
+    typeof upload.folder !== 'string' ||
+    typeof upload.timestamp !== 'number' ||
+    typeof upload.signature !== 'string' ||
+    typeof upload.context !== 'string' ||
+    upload.type !== 'authenticated' ||
+    !Array.isArray(upload.allowedFormats)
+  ) {
+    throw new CheckoutApiError('The store returned invalid receipt upload authorization.', {
+      code: 'INVALID_RESPONSE',
+    })
   }
+  await uploadPrivateReceiptToCloudinary(file, upload)
+
+  const payload = await post('/orders/payment-proof', {
+    ...body,
+    uploadedReceipt: {
+      publicId: upload.publicId,
+      timestamp: upload.timestamp,
+      signature: upload.signature,
+      context: upload.context,
+      originalFilename: file.name,
+    },
+  })
   if (payload?.payment?.submitted !== true || payload.payment.paymentStatus !== 'pending') {
     throw new CheckoutApiError('The store returned an invalid payment confirmation.', {
       code: 'INVALID_RESPONSE',

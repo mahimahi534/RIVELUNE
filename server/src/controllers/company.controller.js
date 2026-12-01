@@ -1,7 +1,30 @@
 import { createCompanyService } from '../services/company.service.js'
+import { ApiError } from '../utils/ApiError.js'
 
 export function createCompanyController(pool, imageStorage) {
   const service = createCompanyService(pool)
+
+  async function saveBrandImage(request, response, metadata) {
+    const { body } = response.locals.validatedRequest
+    try {
+      const field = body.brandType === 'logo' ? 'logoUrl' : 'faviconUrl'
+      const company = await service.updateCompany(
+        request.companyId,
+        { [field]: metadata.url },
+        request.admin,
+      )
+      response.json({ company, image: { url: metadata.url } })
+    } catch (error) {
+      try {
+        await imageStorage.delete(metadata.storagePublicId)
+      } catch (cleanupError) {
+        console.error('Unable to clean up an unrecorded company brand image.', {
+          code: cleanupError?.code ?? 'IMAGE_CLEANUP_FAILED',
+        })
+      }
+      throw error
+    }
+  }
 
   return {
     async storefront(request, response) {
@@ -68,24 +91,41 @@ export function createCompanyController(pool, imageStorage) {
         request.companyId,
         body.brandType,
       )
-      try {
-        const field = body.brandType === 'logo' ? 'logoUrl' : 'faviconUrl'
-        const company = await service.updateCompany(
-          request.companyId,
-          { [field]: metadata.url },
-          request.admin,
+      await saveBrandImage(request, response, metadata)
+    },
+
+    async createBrandImageUploadAuthorization(request, response) {
+      if (typeof imageStorage?.createBrandUploadAuthorization !== 'function') {
+        throw new ApiError(
+          503,
+          'IMAGE_STORAGE_UNAVAILABLE',
+          'Product image uploads are not configured on this server.',
         )
-        response.json({ company, image: { url: metadata.url } })
-      } catch (error) {
-        try {
-          await imageStorage.delete(metadata.storagePublicId)
-        } catch (cleanupError) {
-          console.error('Unable to clean up an unrecorded company brand image.', {
-            code: cleanupError?.code ?? 'IMAGE_CLEANUP_FAILED',
-          })
-        }
-        throw error
       }
+      const { body } = response.locals.validatedRequest
+      const upload = imageStorage.createBrandUploadAuthorization(
+        request.companyId,
+        body.brandType,
+      )
+      response.set('Cache-Control', 'private, no-store, max-age=0')
+      response.json({ upload })
+    },
+
+    async completeBrandImageUpload(request, response) {
+      if (typeof imageStorage?.saveUploadedBrandImage !== 'function') {
+        throw new ApiError(
+          503,
+          'IMAGE_STORAGE_UNAVAILABLE',
+          'Product image uploads are not configured on this server.',
+        )
+      }
+      const { body } = response.locals.validatedRequest
+      const metadata = await imageStorage.saveUploadedBrandImage(
+        body.uploadedImage,
+        request.companyId,
+        body.brandType,
+      )
+      await saveBrandImage(request, response, metadata)
     },
 
     async listCompanies(_request, response) {

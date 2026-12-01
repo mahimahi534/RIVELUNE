@@ -74,9 +74,68 @@ async function writeAudit(executor, admin, action, entityId, details) {
 
 export function createPaymentsService(pool, receiptStorage) {
   return {
-    async submitProof({ orderNumber, phone, transactionReference, file }, companyId) {
+    async createProofUploadAuthorization({ orderNumber, phone }, companyId) {
       const database = requirePool(pool)
-      if (!file) {
+      const [paymentRows] = await database.query(
+        `SELECT order_record.id AS order_id, order_record.order_number,
+                payment.id AS payment_id, payment.method, payment.status
+         FROM orders order_record
+         JOIN payments payment ON payment.order_id = order_record.id
+         WHERE order_record.order_number = $1
+           AND order_record.customer_phone = $2
+           AND order_record.company_id = $3
+         ORDER BY payment.id DESC
+         LIMIT 1`,
+        [orderNumber, phone, companyId],
+      )
+      const payment = paymentRows[0]
+      if (!payment) {
+        throw new ApiError(404, 'ORDER_NOT_FOUND', 'No order matched those details.')
+      }
+      if (!['easypaisa', 'jazzcash'].includes(payment.method)) {
+        throw new ApiError(
+          409,
+          'PAYMENT_PROOF_NOT_APPLICABLE',
+          'This order does not use a wallet transfer payment.',
+        )
+      }
+      if (!['pending', 'failed'].includes(payment.status)) {
+        throw new ApiError(409, 'PAYMENT_NOT_PENDING', 'This payment can no longer accept a receipt.')
+      }
+      const [receiptRows] = await database.query(
+        `SELECT id
+         FROM payment_receipts
+         WHERE payment_id = $1
+         ORDER BY id DESC
+         LIMIT 1`,
+        [payment.payment_id],
+      )
+      if (payment.status === 'pending' && receiptRows.length > 0) {
+        throw new ApiError(
+          409,
+          'PAYMENT_PROOF_ALREADY_SUBMITTED',
+          'A receipt was already submitted for this payment. Track the order for its current status.',
+        )
+      }
+      if (typeof receiptStorage?.createUploadAuthorization !== 'function') {
+        throw new ApiError(
+          503,
+          'PAYMENT_RECEIPT_STORAGE_UNAVAILABLE',
+          'Payment receipt storage is not configured on this server.',
+        )
+      }
+      return receiptStorage.createUploadAuthorization(String(payment.payment_id))
+    },
+
+    async submitProof({
+      orderNumber,
+      phone,
+      transactionReference,
+      file,
+      uploadedReceipt,
+    }, companyId) {
+      const database = requirePool(pool)
+      if ((!file && !uploadedReceipt) || (file && uploadedReceipt)) {
         throw new ApiError(400, 'PAYMENT_RECEIPT_REQUIRED', 'Choose a payment receipt image.')
       }
 
@@ -128,12 +187,17 @@ export function createPaymentsService(pool, receiptStorage) {
           )
         }
 
-        savedReceipt = await receiptStorage.save(file)
+        savedReceipt = file
+          ? await receiptStorage.save(file)
+          : await receiptStorage.saveUploaded(
+              uploadedReceipt,
+              String(payment.payment_id),
+            )
         const [receiptResult] = await connection.query(
           `INSERT INTO payment_receipts
              (payment_id, storage_provider, storage_key, original_filename,
               content_type, size_bytes, sha256)
-           VALUES ($1, 'private_local', $2, $3, $4, $5, $6)
+           VALUES ($1, 'private_object', $2, $3, $4, $5, $6)
            RETURNING id`,
           [
             payment.payment_id,
@@ -165,14 +229,35 @@ export function createPaymentsService(pool, receiptStorage) {
           submitted: true,
         }
       } catch (error) {
-        await connection.rollback()
-        if (savedReceipt) {
+        let rolledBack = false
+        try {
+          await connection.rollback()
+          rolledBack = true
+        } catch (rollbackError) {
+          const code = typeof rollbackError?.code === 'string' &&
+            /^[A-Z0-9_]{1,48}$/i.test(rollbackError.code)
+            ? rollbackError.code
+            : 'ROLLBACK_FAILED'
+          console.error('Payment proof transaction rollback failed.', { code })
+        }
+        if (savedReceipt && rolledBack) {
           try {
-            await receiptStorage.delete(savedReceipt.storageKey)
+            const [registeredReceipts] = await database.query(
+              `SELECT id
+               FROM payment_receipts
+               WHERE storage_key = $1
+               LIMIT 1`,
+              [savedReceipt.storageKey],
+            )
+            if (registeredReceipts.length === 0) {
+              await receiptStorage.delete(savedReceipt.storageKey)
+            }
           } catch (cleanupError) {
-            console.error('Unable to remove an unrecorded private payment receipt.', {
-              code: cleanupError?.code ?? 'RECEIPT_CLEANUP_FAILED',
-            })
+            const code = typeof cleanupError?.code === 'string' &&
+              /^[A-Z0-9_]{1,48}$/i.test(cleanupError.code)
+              ? cleanupError.code
+              : 'RECEIPT_CLEANUP_FAILED'
+            console.error('Unable to remove an unrecorded private payment receipt.', { code })
           }
         }
         if (error?.code === '23505') {

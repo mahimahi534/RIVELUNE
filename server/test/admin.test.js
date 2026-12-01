@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { Writable } from 'node:stream'
+import { ipKeyGenerator } from 'express-rate-limit'
 import test from 'node:test'
 import { createApp } from '../src/app.js'
 import { createAdminController } from '../src/controllers/admin.controller.js'
 import { createCloudinaryImageStorage } from '../src/services/cloudinaryImageStorage.js'
 import { createAdminCatalogService } from '../src/services/adminCatalog.service.js'
 import { createAdminOrdersService } from '../src/services/adminOrders.service.js'
+import { apiRateLimiter } from '../src/middleware/apiRateLimiter.js'
 import { hashPassword } from '../src/utils/passwordHash.js'
 
 const frontendOrigin = 'http://localhost:5173'
@@ -823,11 +826,17 @@ const imageFixtures = {
 function createMockImageStorage() {
   const uploads = []
   const deletes = []
+  const directAssets = new Map()
   const client = {
     config() {},
     api: {
       async ping() {
         return { status: 'ok' }
+      },
+      async resource(publicId) {
+        const resource = directAssets.get(publicId)
+        if (!resource) throw Object.assign(new Error('missing test asset'), { http_code: 404 })
+        return resource.metadata
       },
     },
     uploader: {
@@ -862,17 +871,30 @@ function createMockImageStorage() {
       },
       async destroy(publicId) {
         deletes.push(publicId)
+        directAssets.delete(publicId)
         return { result: 'ok' }
+      },
+    },
+    utils: {
+      api_sign_request(params, secret) {
+        return createHash('sha1').update(JSON.stringify(params) + secret).digest('hex')
       },
     },
   }
   return {
     uploads,
     deletes,
+    directAssets,
     client,
     storage: createCloudinaryImageStorage({
       client,
       credentials: { cloudName: 'test', apiKey: 'test-key', apiSecret: 'test-secret' },
+      fetchRequest: async (url) => {
+        const asset = [...directAssets.values()].find((item) => item.metadata.secure_url === url)
+        return asset
+          ? new Response(asset.bytes, { status: 200 })
+          : new Response('missing asset', { status: 404 })
+      },
     }),
   }
 }
@@ -1294,6 +1316,85 @@ test('authenticated image uploads accept JPEG, PNG, and WebP, persist metadata, 
       ],
     )
   }, imageStorage.storage)
+})
+
+test('direct product image uploads are bound to the tenant and keep Cloudinary public-image metadata', async () => {
+  const mock = createAdminPool()
+  mock.state.admin.password_hash = await passwordHash
+  const imageStorage = createMockImageStorage()
+  const rateLimitKey = ipKeyGenerator('::ffff:127.0.0.1')
+  await apiRateLimiter.resetKey(rateLimitKey)
+
+  await withServer(mock.pool, async (baseUrl) => {
+    const session = await login(baseUrl)
+    const productResponse = await send(baseUrl, '/api/admin/products', {
+      method: 'POST',
+      cookie: session.cookie,
+      csrfToken: session.body.csrfToken,
+      body: productBody(),
+    })
+    const { product } = await productResponse.json()
+    const authorizationResponse = await send(
+      baseUrl,
+      `/api/admin/products/${product.id}/images/upload-authorization`,
+      {
+        method: 'POST',
+        cookie: session.cookie,
+        csrfToken: session.body.csrfToken,
+        body: { altText: 'Direct upload image' },
+      },
+    )
+    assert.equal(authorizationResponse.status, 200)
+    const { upload } = await authorizationResponse.json()
+    assert.equal(upload.type, 'upload')
+    assert.equal(upload.resourceType, 'image')
+    assert.equal(upload.apiKey, 'test-key')
+    assert.equal(JSON.stringify(upload).includes('test-secret'), false)
+    assert.ok(upload.publicId.startsWith(`rivelune/products/${product.id}/`))
+    assert.match(upload.signature, /^[0-9a-f]{40}$/)
+
+    const secureUrl =
+      `https://res.cloudinary.com/test/image/upload/${upload.publicId}.png`
+    imageStorage.directAssets.set(upload.publicId, {
+      bytes: imageFixtures.png.bytes,
+      metadata: {
+        public_id: upload.publicId,
+        resource_type: 'image',
+        type: 'upload',
+        format: 'png',
+        bytes: imageFixtures.png.bytes.length,
+        width: 1,
+        height: 1,
+        secure_url: secureUrl,
+      },
+    })
+    const completionResponse = await send(
+      baseUrl,
+      `/api/admin/products/${product.id}/images/upload-complete`,
+      {
+        method: 'POST',
+        cookie: session.cookie,
+        csrfToken: session.body.csrfToken,
+        body: {
+          altText: 'Direct upload image',
+          uploadedImage: {
+            publicId: upload.publicId,
+            timestamp: upload.timestamp,
+            signature: upload.signature,
+            context: upload.context,
+          },
+        },
+      },
+    )
+    assert.equal(completionResponse.status, 201, await completionResponse.clone().text())
+    const { image } = await completionResponse.json()
+    assert.equal(image.url, secureUrl)
+    assert.equal(image.storageProvider, 'cloudinary')
+    assert.equal(image.altText, 'Direct upload image')
+    assert.equal(mock.state.images.get(product.id).length, 1)
+    assert.equal(mock.state.images.get(product.id)[0].storage_public_id, upload.publicId)
+  }, imageStorage.storage)
+  await apiRateLimiter.resetKey(rateLimitKey)
 })
 
 test('Cloudinary diagnostics require an image-management role and never expose credentials', async () => {

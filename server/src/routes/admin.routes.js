@@ -18,6 +18,7 @@ import {
   adminImageOrderSchema,
   adminImageColorOrderSchema,
   adminImageUploadSchema,
+  adminImageUploadCompleteSchema,
   adminProductColorCreateSchema,
   adminProductColorUpdateSchema,
   adminInventoryListSchema,
@@ -186,6 +187,20 @@ export function createAdminRouter(pool, imageStorage, receiptStorage) {
     receiveProductImage,
     validateRequest(adminImageUploadSchema),
     controller.uploadProductImage,
+  )
+  router.post(
+    '/products/:id/images/upload-authorization',
+    requireAdminCsrf,
+    requireWriteRole,
+    validateRequest(adminImageUploadSchema),
+    controller.createProductImageUploadAuthorization,
+  )
+  router.post(
+    '/products/:id/images/upload-complete',
+    requireAdminCsrf,
+    requireWriteRole,
+    validateRequest(adminImageUploadCompleteSchema),
+    controller.completeProductImageUpload,
   )
   router.post(
     '/products/:id/images',

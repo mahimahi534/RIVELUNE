@@ -603,14 +603,13 @@ from the confirmation page or order tracking page. Uploading a receipt does
 not mark a payment as paid; an authorized administrator must approve or reject
 each submission. Never request wallet PINs or OTPs.
 
-Payment proofs are stored as private local files, outside the static web root,
-and are accessible only through authenticated admin routes. Set
-`PRIVATE_PAYMENT_RECEIPT_DIR` in `server/.env` to an absolute, durable directory
-outside the project’s public/static directories for deployment. Restrict
-filesystem access and include this directory in protected backups. The default
-is `server/private-data/payment-receipts` and is gitignored. Configure the
-directory before deployment; moving it later requires migrating the files
-while preserving the database storage keys.
+Payment proofs are stored as authenticated Cloudinary assets in the dedicated
+`rivelune/payment-receipts` folder, separate from public product and company
+images. The API retrieves receipt bytes server-side through short-lived signed
+downloads; it never sends a Cloudinary URL to the browser. Configure
+`CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` for
+receipt storage. Receipt viewing remains behind the existing authenticated
+admin routes.
 
 Use **Admin → Shipping** to configure COD availability, default shipping fee,
 free-shipping threshold, shipping zones/rates, and delivery estimates. Checkout
@@ -678,7 +677,7 @@ stored in the customer or administrator database.
 
 The project is prepared for production through environment-specific
 configuration. It has not been deployed because no production host, database,
-domain, TLS certificate, Cloudinary account, or private receipt volume was
+domain, TLS certificate, or Cloudinary account was
 provided or approved. Do not use development seed data or test payment details
 in production.
 
@@ -726,17 +725,17 @@ Backend:
   only to the number configured by the reverse proxy.
 - `RATE_LIMIT_WINDOW_MS` and `RATE_LIMIT_MAX`: API throttling.
 - `DATABASE_URL`: PostgreSQL connection URL. Set the Neon pooled connection
-  string as a secret in Render; keep it out of frontend configuration and Git.
+  string as a hosting secret; keep it out of frontend configuration and Git.
 - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and
-  `CLOUDINARY_API_SECRET`: Optional but required for product uploads.
-- `PRIVATE_PAYMENT_RECEIPT_DIR`: Required in production; use an absolute,
-  private, persistent directory outside the public web root.
+  `CLOUDINARY_API_SECRET`: Required for private payment receipts and product
+  image uploads.
 
 #### Database setup
 
 Use a dedicated Neon PostgreSQL database and least-privilege application
-credentials. Set the pooled `DATABASE_URL` on Render, then run migrations only
-after reviewing the migration plan and confirming the target database:
+credentials. Set the pooled `DATABASE_URL` in the hosting environment, then run
+migrations only after reviewing the migration plan and confirming the target
+database:
 
 ```powershell
 npm --prefix server run db:migrate
@@ -745,8 +744,9 @@ npm --prefix server run admin:create-first
 
 The migration runner checks schema migration IDs and checksums, applies
 migrations in sorted order, records completed migrations, and rolls back
-transactional migrations on failure. Back up the database and private receipt
-volume before migrations or destructive operations.
+transactional migrations on failure. Back up the database and verify the
+Cloudinary account's retention and recovery settings before migrations or
+destructive operations.
 
 The additive tenant migrations preserve existing records by assigning legacy
 store data to the existing `rivelune` company. Verify the migration status and
@@ -762,26 +762,60 @@ and payment collection are intentionally not implemented.
 Create or verify production Easypaisa/JazzCash account details through the
 admin payment-settings screen only after confirming the business account.
 Wallet transfers remain pending until an authorized administrator approves a
-receipt. Back up the private receipt directory with restricted access and
-configure its filesystem permissions. No receipt directory or public receipt URL
-is exposed to storefront users.
+receipt. Configure the Cloudinary account with least-privilege access and
+appropriate retention and recovery settings. RIVELUNE does not return a
+Cloudinary delivery URL or storage key to storefront users.
 
 #### Hosting arrangement
 
-Recommended production arrangement:
+##### One-project Vercel deployment
 
-- Static frontend hosting or CDN for the Vite `dist/` directory.
-- A Node process or container for `server/`.
-- Managed Neon PostgreSQL reachable only by the API.
-- HTTPS termination at the frontend/API reverse proxy or CDN.
-- Cloudinary for public product images.
-- A persistent private volume or restricted object-based private storage for
-  payment proofs. The current local-file implementation requires a persistent
-  filesystem volume; ephemeral containers must not be used for proof storage.
+The repository is configured as one Vercel project. Vercel builds the root
+Vite application into `dist/`, serves `/` and frontend routes (including
+`/admin`) from the SPA, and routes `/api/*` to the catch-all function in
+`api/[...path].js`. That function imports the existing Express app without
+removing or duplicating the `/api` prefix. The local `server/src/index.js`
+entry point and Vite `/api` development proxy remain available.
 
-The frontend and API domains should share the exact HTTPS origins in
-`FRONTEND_ORIGINS`. If they use separate domains, configure HTTPS CORS and
-secure cookies for the API domain. Production cookie settings require HTTPS.
+Vercel runs `npm ci` at the repository root and `npm --prefix server ci` for
+the backend. Each package uses its checked-in lockfile. No backend
+dependencies are duplicated into the frontend package.
+
+Set these Vercel project environment variables for Production (and Preview
+only when using separate test services):
+
+- `NODE_ENV=production`
+- `FRONTEND_ORIGINS=https://your-domain.example` (the exact storefront origin)
+- `DATABASE_URL` (pooled Neon PostgreSQL connection string)
+- `CLOUDINARY_CLOUD_NAME`
+- `CLOUDINARY_API_KEY`
+- `CLOUDINARY_API_SECRET`
+- `TRUST_PROXY=1` for the Vercel proxy; review this if the proxy topology
+  changes.
+- `DEFAULT_COMPANY_SLUG` is optional and defaults to `rivelune`.
+- `STOREFRONT_ROOT_DOMAIN` is optional for deployments using tenant subdomains.
+- `VITE_API_BASE_URL` is optional; the frontend defaults to same-origin `/api`.
+
+The Cloudinary API key and a short-lived signed upload authorization are sent
+to the browser only for a payment receipt or admin image upload; the API secret
+and signed private receipt-download URLs remain server-side. These uploads go
+directly to Cloudinary so they do not exceed Vercel Functions' 4.5 MB
+request-body limit. Protected admin receipt downloads are streamed through
+Express, never redirected to Cloudinary. Vercel Hobby supports the Functions
+and rewrite configuration used here; the Pro/Enterprise-only larger function
+body setting is not required. If a browser is abandoned after uploading but
+before finalization, an unreferenced Cloudinary asset can remain. Database
+failures during finalization trigger cleanup, but interrupted clients require
+periodic Cloudinary inventory review and cleanup.
+
+Neon and Cloudinary remain external managed services. Receipts and product
+images are not persisted to the Vercel filesystem. Deployments, domains,
+environment values, and database migrations must still be configured and
+verified separately.
+
+For a non-Vercel deployment, run the static Vite build and the standalone
+Express server behind a reverse proxy that sends `/api/*` to Express and
+frontend routes to `dist/index.html`. Production cookies require HTTPS.
 
 #### Production verification checklist
 
@@ -798,8 +832,8 @@ Before declaring deployment complete:
 6. Place test orders only in an isolated/staging environment. Verify inventory,
    duplicate-submission protection, confirmation, tracking, status history,
    and payment receipt privacy.
-7. Confirm HTTPS, private receipt paths, backups, database restores, and
-   monitoring.
+7. Confirm HTTPS, authenticated receipt retrieval, Cloudinary recovery settings,
+   database restores, and monitoring.
 
 #### Testing commands
 

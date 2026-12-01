@@ -1,9 +1,24 @@
+import { Readable } from 'node:stream'
 import { createPaymentsService } from '../services/payments.service.js'
+
+function* bufferChunks(buffer) {
+  const chunkSize = 64 * 1024
+  for (let offset = 0; offset < buffer.length; offset += chunkSize) {
+    yield buffer.subarray(offset, offset + chunkSize)
+  }
+}
 
 export function createPaymentsController(pool, receiptStorage) {
   const service = createPaymentsService(pool, receiptStorage)
 
   return {
+    async createProofUploadAuthorization(request, response) {
+      const { body } = response.locals.validatedRequest
+      const upload = await service.createProofUploadAuthorization(body, request.companyId)
+      response.set('Cache-Control', 'private, no-store, max-age=0')
+      response.json({ upload })
+    },
+
     async submitProof(request, response) {
       const { body } = response.locals.validatedRequest
       const result = await service.submitProof(
@@ -43,7 +58,8 @@ export function createPaymentsController(pool, receiptStorage) {
         'X-Content-Type-Options': 'nosniff',
         'Cross-Origin-Resource-Policy': 'same-site',
       })
-      response.status(200).send(receipt.data)
+      response.status(200)
+      Readable.from(bufferChunks(receipt.data)).pipe(response)
     },
 
     async approve(request, response) {
