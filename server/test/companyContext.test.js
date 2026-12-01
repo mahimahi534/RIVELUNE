@@ -45,6 +45,30 @@ async function withStorefrontConfig(overrides, callback) {
   }
 }
 
+async function withVercelEnvironment(overrides, callback) {
+  const original = Object.fromEntries(
+    Object.keys(overrides).map((key) => [key, process.env[key]]),
+  )
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) {
+      delete process.env[key]
+    } else {
+      process.env[key] = value
+    }
+  }
+  try {
+    await callback()
+  } finally {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) {
+        delete process.env[key]
+      } else {
+        process.env[key] = value
+      }
+    }
+  }
+}
+
 test('store administrators cannot override their authenticated company with a request header', async () => {
   const pool = createQueryPool(() => [{ id: '99' }])
   const middleware = requireAdminCompanyScope(pool)
@@ -131,6 +155,159 @@ test('storefront query safely handles both nullable resolution parameters', asyn
       assert.match(pool.calls[0].sql, /\$3::text IS NOT NULL/)
     },
   )
+})
+
+test('Preview deployment host and domain header resolve the configured default company slug', async () => {
+  const deploymentHost = 'rivelune-preview-branch.vercel.app'
+
+  await withVercelEnvironment({
+    VERCEL_ENV: 'preview',
+    VERCEL_URL: deploymentHost,
+  }, async () => {
+    await withStorefrontConfig(
+      { defaultCompanySlug: 'preview-default-store' },
+      async () => {
+        const pool = createQueryPool(() => [{ id: '84' }])
+        const request = createRequest({
+          hostname: deploymentHost,
+          headers: { 'x-store-domain': deploymentHost },
+        })
+
+        assert.equal(await runMiddleware(resolveStoreContext(pool), request), null)
+        assert.equal(request.companyId, '84')
+        assert.deepEqual(pool.calls[0].values, [
+          'preview-default-store',
+          'preview-default-store',
+          null,
+          null,
+        ])
+        assert.match(pool.calls[0].sql, /is_active = TRUE/)
+      },
+    )
+  })
+})
+
+test('Preview default resolution does not apply when either host identifier differs', async (t) => {
+  const deploymentHost = 'rivelune-preview-branch.vercel.app'
+
+  await withVercelEnvironment({
+    VERCEL_ENV: 'preview',
+    VERCEL_URL: deploymentHost,
+  }, async () => {
+    await t.test('request hostname differs from VERCEL_URL', async () => {
+      const pool = createQueryPool(() => [])
+      const request = createRequest({
+        hostname: 'other-preview.vercel.app',
+        headers: { 'x-store-domain': deploymentHost },
+      })
+
+      const error = await runMiddleware(resolveStoreContext(pool), request)
+
+      assert.equal(error.code, 'STORE_NOT_FOUND')
+      assert.deepEqual(pool.calls[0].values, [
+        null,
+        null,
+        deploymentHost,
+        deploymentHost,
+      ])
+    })
+
+    await t.test('X-Store-Domain differs from VERCEL_URL', async () => {
+      const pool = createQueryPool(() => [])
+      const request = createRequest({
+        hostname: deploymentHost,
+        headers: { 'x-store-domain': 'other-preview.vercel.app' },
+      })
+
+      const error = await runMiddleware(resolveStoreContext(pool), request)
+
+      assert.equal(error.code, 'STORE_NOT_FOUND')
+      assert.deepEqual(pool.calls[0].values, [
+        null,
+        null,
+        'other-preview.vercel.app',
+        'other-preview.vercel.app',
+      ])
+    })
+
+    await t.test('unrelated custom domain keeps verified-domain resolution', async () => {
+      const pool = createQueryPool(() => [])
+      const request = createRequest({
+        hostname: 'shop.example.com',
+        headers: { 'x-store-domain': 'shop.example.com' },
+      })
+
+      const error = await runMiddleware(resolveStoreContext(pool), request)
+
+      assert.equal(error.code, 'STORE_NOT_FOUND')
+      assert.deepEqual(pool.calls[0].values, [
+        null,
+        null,
+        'shop.example.com',
+        'shop.example.com',
+      ])
+      assert.match(pool.calls[0].sql, /custom_domain_verified_at IS NOT NULL/)
+    })
+  })
+})
+
+test('explicit store slugs continue to resolve on a Vercel Preview hostname', async () => {
+  const deploymentHost = 'rivelune-preview-branch.vercel.app'
+
+  await withVercelEnvironment({
+    VERCEL_ENV: 'preview',
+    VERCEL_URL: deploymentHost,
+  }, async () => {
+    await withStorefrontConfig(
+      { defaultCompanySlug: 'preview-default-store' },
+      async () => {
+        const pool = createQueryPool(() => [{ id: '96' }])
+        const request = createRequest({
+          hostname: deploymentHost,
+          headers: { 'x-store-slug': 'explicit-store' },
+        })
+
+        assert.equal(await runMiddleware(resolveStoreContext(pool), request), null)
+        assert.equal(request.companyId, '96')
+        assert.deepEqual(pool.calls[0].values, [
+          'explicit-store',
+          'explicit-store',
+          null,
+          null,
+        ])
+      },
+    )
+  })
+})
+
+test('Production deployment host does not use the Preview default-company fallback', async () => {
+  const deploymentHost = 'rivelune-preview-branch.vercel.app'
+
+  await withVercelEnvironment({
+    VERCEL_ENV: 'production',
+    VERCEL_URL: deploymentHost,
+  }, async () => {
+    await withStorefrontConfig(
+      { defaultCompanySlug: 'preview-default-store' },
+      async () => {
+        const pool = createQueryPool(() => [])
+        const request = createRequest({
+          hostname: deploymentHost,
+          headers: { 'x-store-domain': deploymentHost },
+        })
+
+        const error = await runMiddleware(resolveStoreContext(pool), request)
+
+        assert.equal(error.code, 'STORE_NOT_FOUND')
+        assert.deepEqual(pool.calls[0].values, [
+          null,
+          null,
+          deploymentHost,
+          deploymentHost,
+        ])
+      },
+    )
+  })
 })
 
 test('invalid store slugs are rejected before querying the database', async (t) => {

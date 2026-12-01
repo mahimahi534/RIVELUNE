@@ -8,6 +8,14 @@ function normalizedHost(host) {
   return String(host ?? '').trim().toLowerCase().replace(/\.$/, '')
 }
 
+function isCurrentVercelPreviewHost(host, requestedDomain) {
+  const deploymentHost = normalizedHost(process.env.VERCEL_URL)
+  return process.env.VERCEL_ENV === 'preview' &&
+    deploymentHost !== '' &&
+    host === deploymentHost &&
+    requestedDomain === deploymentHost
+}
+
 function companySlugForHost(host) {
   const root = config.storefrontRootDomain
   if (!root || !host.endsWith(`.${root}`)) return null
@@ -35,7 +43,11 @@ export function resolveStoreContext(pool) {
         if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(requestedDomain)) {
           throw new ApiError(400, 'INVALID_STORE', 'The requested store could not be resolved.')
         }
-        domain = requestedDomain
+        if (!requestedSlug && isCurrentVercelPreviewHost(host, requestedDomain)) {
+          slug = config.defaultCompanySlug
+        } else {
+          domain = requestedDomain
+        }
       } else if (requestedSlug) {
         if (!slugPattern.test(requestedSlug)) {
           throw new ApiError(400, 'INVALID_STORE', 'The requested store could not be resolved.')
