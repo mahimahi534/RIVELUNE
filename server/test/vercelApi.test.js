@@ -66,7 +66,9 @@ test('nested admin routes rewrite to the shared API function and preserve reques
     request.query = Object.fromEntries(
       new URL(request.url, 'http://localhost').searchParams.entries(),
     )
-    request.query['...path'] = request.url.split('?')[0].slice('/api/'.length)
+    const pathname = new URL(request.url, 'http://localhost').pathname
+    request.query['...path'] = pathname.slice('/api/'.length)
+    request.query.adminPath = pathname.slice('/api/admin/'.length)
     handler(request, response)
   })
 
@@ -84,7 +86,7 @@ test('nested admin routes rewrite to the shared API function and preserve reques
           ? { method, path }
           : undefined
         const response = await fetch(
-          `http://127.0.0.1:${port}${path}?page=2&sort=newest`,
+          `http://127.0.0.1:${port}${path}?page=1&limit=5&sort=newest`,
           {
             method,
             headers: body ? { 'Content-Type': 'application/json' } : undefined,
@@ -97,7 +99,7 @@ test('nested admin routes rewrite to the shared API function and preserve reques
         assert.deepEqual(payload, {
           method,
           path,
-          query: { page: '2', sort: 'newest' },
+          query: { page: '1', limit: '5', sort: 'newest' },
           body: body ?? null,
         })
       }

@@ -25,6 +25,9 @@ export function createVercelApiHandler(expressApp) {
     ) {
       delete query['...path']
     }
+    if (query && typeof query === 'object' && Object.hasOwn(query, 'adminPath')) {
+      delete query.adminPath
+    }
 
     const diagnosticId = randomUUID()
     request.riveluneDiagnosticId = diagnosticId
