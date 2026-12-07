@@ -22,6 +22,7 @@ import * as productColorsSchema from '../migrations/007_product_colors.js'
 import * as companyStoreTenancySchema from '../migrations/008_company_store_tenancy.js'
 import * as subscriptionsSchema from '../migrations/009_subscriptions.js'
 import * as newsletterSchema from '../migrations/010_newsletter_subscribers.js'
+import * as companyStoreStampSchema from '../migrations/011_company_store_stamp.js'
 import { hashPassword, verifyPassword } from '../src/utils/passwordHash.js'
 
 function createMigrationPool({ failCommit = false, failRollback = false } = {}) {
@@ -649,6 +650,7 @@ test('migrations are recorded once, checksummed, and run in sorted discovery ord
     companyStoreTenancySchema,
     subscriptionsSchema,
     newsletterSchema,
+    companyStoreStampSchema,
   ]
   assert.ok(migrationModules.every((migration) => migration.transactional === true))
 
@@ -673,13 +675,15 @@ test('migrations are recorded once, checksummed, and run in sorted discovery ord
     '008_company_store_tenancy',
     '009_subscriptions',
     '010_newsletter_subscribers',
+    '011_company_store_stamp',
   ])
   assert.deepEqual(secondRun, [])
-  assert.equal(mock.applied.size, 10)
+  assert.equal(mock.applied.size, 11)
   assert.equal(createdTables.filter((name) => name !== 'schema_migrations').length, 32)
   assert.equal(indexStatements.length, 66)
   assert.equal((schemaSql.match(/FOREIGN KEY\s*\(/g) ?? []).length, 61)
   assert.equal((schemaSql.match(/CONSTRAINT\s+\w+\s+UNIQUE\s*\(/g) ?? []).length, 23)
+  assert.ok(mock.queries.some((sql) => sql.includes('ALTER TABLE companies ADD COLUMN IF NOT EXISTS stamp_url VARCHAR(2048) NULL')))
   assert.match(schemaSql, /WHERE migration_id = \$1/)
   assert.match(schemaSql, /VALUES \(\$1, \$2\)/)
   assert.ok(mock.queries.some((sql) => sql.includes('pg_advisory_xact_lock($1, $2)')))

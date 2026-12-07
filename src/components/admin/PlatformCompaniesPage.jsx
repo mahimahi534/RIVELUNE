@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAdminAuth } from '../../context/useAdminAuth.js'
 import { adminApi } from '../../services/adminApi.js'
 
@@ -13,36 +13,74 @@ const initialForm = {
   timezone: 'Asia/Karachi',
 }
 
+function isCompanySummary(company) {
+  return Boolean(
+    company &&
+    typeof company === 'object' &&
+    !Array.isArray(company) &&
+    typeof company.id === 'string' &&
+    typeof company.companyName === 'string' &&
+    typeof company.storeName === 'string' &&
+    typeof company.subdomain === 'string' &&
+    company.subdomain.trim(),
+  )
+}
+
 function PlatformCompaniesPage() {
   const { csrfToken } = useAdminAuth()
   const [companies, setCompanies] = useState([])
   const [form, setForm] = useState(initialForm)
   const [invitationUrl, setInvitationUrl] = useState('')
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [rootDomain, setRootDomain] = useState('')
+  const [listError, setListError] = useState('')
+  const [initialLoading, setInitialLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [operationInProgress, setOperationInProgress] = useState(false)
+  const operationLock = useRef(false)
+  const rootDomain = import.meta.env?.VITE_STOREFRONT_ROOT_DOMAIN ?? ''
 
   const loadCompanies = useCallback(async (signal) => {
-    try {
-      const { companies: items } = await adminApi('/platform/companies', { signal })
-      setCompanies(items)
-      setError('')
-    } catch (requestError) {
-      if (requestError?.name !== 'AbortError') setError(requestError.message)
-    } finally {
-      if (!signal?.aborted) setLoading(false)
+    const payload = await adminApi('/platform/companies', { signal })
+    const items = payload?.companies
+    if (!Array.isArray(items) || items.some((company) => !isCompanySummary(company))) {
+      throw new Error('The administration service returned an invalid store list.')
     }
+    return items
   }, [])
 
   useEffect(() => {
     const controller = new AbortController()
-    setRootDomain(import.meta.env?.VITE_STOREFRONT_ROOT_DOMAIN ?? '')
     loadCompanies(controller.signal)
+      .then((items) => {
+        setCompanies(items)
+        setListError('')
+      })
+      .catch((requestError) => {
+        if (!controller.signal.aborted) setListError(requestError.message)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setInitialLoading(false)
+      })
     return () => controller.abort()
   }, [loadCompanies])
 
+  async function refreshCompanies() {
+    setRefreshing(true)
+    try {
+      setCompanies(await loadCompanies())
+      setListError('')
+    } catch (requestError) {
+      setListError(requestError.message)
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   async function createCompany(event) {
     event.preventDefault()
+    if (operationLock.current) return
+    operationLock.current = true
+    setOperationInProgress(true)
     setError('')
     setInvitationUrl('')
     try {
@@ -51,18 +89,31 @@ function PlatformCompaniesPage() {
         body: form,
         csrfToken,
       })
+      if (
+        !isCompanySummary(result?.company) ||
+        typeof result.invitationToken !== 'string' ||
+        !result.invitationToken
+      ) {
+        throw new Error('The administration service returned an invalid store creation response.')
+      }
       const url = new URL('/admin/accept-invitation', window.location.origin)
       url.searchParams.set('token', result.invitationToken)
       url.searchParams.set('store', result.company.subdomain)
       setInvitationUrl(url.href)
       setForm(initialForm)
-      await loadCompanies()
+      await refreshCompanies()
     } catch (requestError) {
       setError(requestError.message)
+    } finally {
+      operationLock.current = false
+      setOperationInProgress(false)
     }
   }
 
   async function updateCompany(companyId, updates) {
+    if (operationLock.current) return
+    operationLock.current = true
+    setOperationInProgress(true)
     setError('')
     try {
       await adminApi(`/platform/companies/${companyId}`, {
@@ -70,9 +121,12 @@ function PlatformCompaniesPage() {
         body: updates,
         csrfToken,
       })
-      await loadCompanies()
+      await refreshCompanies()
     } catch (requestError) {
       setError(requestError.message)
+    } finally {
+      operationLock.current = false
+      setOperationInProgress(false)
     }
   }
 
@@ -104,6 +158,19 @@ function PlatformCompaniesPage() {
         <button className="admin-button" type="button" onClick={clearSelection}>Clear selected store</button>
       </header>
       {error && <p className="admin-inline-error" role="alert">{error}</p>}
+      {listError && (
+        <p className="admin-inline-error" role="alert">
+          {listError}{' '}
+          <button
+            className="admin-button"
+            type="button"
+            onClick={refreshCompanies}
+            disabled={refreshing || operationInProgress}
+          >
+            {refreshing ? 'Retrying…' : 'Retry'}
+          </button>
+        </p>
+      )}
       {invitationUrl && (
         <section className="admin-panel" aria-live="polite">
           <h2>Owner invitation link</h2>
@@ -123,14 +190,17 @@ function PlatformCompaniesPage() {
           <label>Currency<input value={form.currency} onChange={(event) => setForm((value) => ({ ...value, currency: event.target.value.toUpperCase() }))} required pattern="[A-Z]{3}" maxLength={3} /></label>
           <label>Timezone<input value={form.timezone} onChange={(event) => setForm((value) => ({ ...value, timezone: event.target.value }))} required maxLength={64} /></label>
           <div className="admin-form-grid__full">
-            <button className="admin-button admin-button--primary" type="submit">Create store and owner invite</button>
+            <button className="admin-button admin-button--primary" type="submit" disabled={operationInProgress}>
+              {operationInProgress ? 'Saving store…' : 'Create store and owner invite'}
+            </button>
           </div>
         </form>
       </section>
       <section className="admin-panel">
         <div className="admin-panel-heading"><div><p className="admin-eyebrow">Tenant directory</p><h2>Stores</h2></div></div>
-        {loading ? <div className="admin-loading" role="status">Loading companies…</div> : companies.length === 0 ? (
-          <p className="admin-empty-copy">No company stores are configured yet.</p>
+        {refreshing && <p role="status">Refreshing stores…</p>}
+        {initialLoading ? <div className="admin-loading" role="status">Loading companies…</div> : companies.length === 0 ? (
+          listError ? null : <p className="admin-empty-copy">No company stores are configured yet.</p>
         ) : (
           <div className="admin-company-list">
             {companies.map((company) => (
@@ -144,6 +214,7 @@ function PlatformCompaniesPage() {
                     Subscription plan
                     <select
                       value={company.planKey || 'starter'}
+                    disabled={operationInProgress}
                       onChange={(event) => updateCompany(company.id, { planKey: event.target.value })}
                     >
                       <option value="starter">Starter</option>
@@ -155,6 +226,7 @@ function PlatformCompaniesPage() {
                     Subscription status
                     <select
                       value={company.subscriptionStatus || 'trialing'}
+                      disabled={operationInProgress}
                       onChange={(event) => updateCompany(company.id, { subscriptionStatus: event.target.value })}
                     >
                       <option value="trialing">Trial</option>
@@ -165,11 +237,12 @@ function PlatformCompaniesPage() {
                     </select>
                   </label>
                 </div>
-                <button className="admin-button" type="button" onClick={() => openCompany(company.id)}>Open store dashboard</button>
+                <button className="admin-button" type="button" onClick={() => openCompany(company.id)} disabled={operationInProgress}>Open store dashboard</button>
                 <button
                   className="admin-button"
                   type="button"
                   onClick={() => updateCompany(company.id, { isActive: !company.isActive })}
+                  disabled={operationInProgress}
                 >
                   {company.isActive ? 'Suspend store' : 'Reactivate store'}
                 </button>

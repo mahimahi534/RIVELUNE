@@ -558,7 +558,7 @@ export function createCloudinaryImageStorage({
     },
 
     createBrandUploadAuthorization(companyId, brandType) {
-      if (!['logo', 'favicon'].includes(brandType)) {
+      if (!['logo', 'favicon', 'stamp'].includes(brandType)) {
         throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The company image reference is invalid.')
       }
       const folder = `rivelune/companies/${companyId}`
@@ -578,7 +578,7 @@ export function createCloudinaryImageStorage({
     },
 
     async saveUploadedBrandImage(uploadAuthorization, companyId, brandType) {
-      if (!['logo', 'favicon'].includes(brandType)) {
+      if (!['logo', 'favicon', 'stamp'].includes(brandType)) {
         throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The company image reference is invalid.')
       }
       return saveDirectUpload(
@@ -662,7 +662,7 @@ export function createCloudinaryImageStorage({
       if (!file || !Buffer.isBuffer(file.buffer)) {
         throw new ApiError(400, 'IMAGE_REQUIRED', 'Choose an image file to upload.')
       }
-      if (!/^[1-9]\d{0,19}$/.test(String(companyId)) || !['logo', 'favicon'].includes(brandType)) {
+      if (!/^[1-9]\d{0,19}$/.test(String(companyId)) || !['logo', 'favicon', 'stamp'].includes(brandType)) {
         throw new ApiError(400, 'INVALID_IMAGE_REFERENCE', 'The company image reference is invalid.')
       }
 

@@ -29,6 +29,7 @@ const companyFields = {
   subdomain,
   logoUrl: publicUrl.nullable(),
   faviconUrl: publicUrl.nullable(),
+  stampUrl: publicUrl.nullable(),
   tagline: z.string().trim().max(180).nullable(),
   primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/),
   secondaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/),
@@ -95,13 +96,13 @@ export const invitationAcceptSchema = {
 
 export const companyUploadSchema = {
   body: z.object({
-    brandType: z.enum(['logo', 'favicon']),
+    brandType: z.enum(['logo', 'favicon', 'stamp']),
   }).strict(),
 }
 
 export const companyUploadCompleteSchema = {
   body: z.object({
-    brandType: z.enum(['logo', 'favicon']),
+    brandType: z.enum(['logo', 'favicon', 'stamp']),
     uploadedImage: z.object({
       publicId: z.string().max(240).regex(
         /^rivelune\/(?:products|companies)\/[1-9]\d{0,19}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,

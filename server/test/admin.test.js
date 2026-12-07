@@ -1022,6 +1022,48 @@ test('administrator routes reject anonymous and read-only staff write requests',
     })
     assert.equal(response.status, 403)
     assert.equal((await response.json()).error.code, 'ADMIN_FORBIDDEN')
+
+    const storeSettings = await send(baseUrl, '/api/admin/company', {
+      method: 'PATCH',
+      cookie: session.cookie,
+      csrfToken: session.body.csrfToken,
+      body: { subdomain: 'staff-store' },
+    })
+    assert.equal(storeSettings.status, 403)
+    assert.equal((await storeSettings.json()).error.code, 'ADMIN_FORBIDDEN')
+
+    const brandUpload = await send(baseUrl, '/api/admin/company/brand-image/upload-authorization', {
+      method: 'POST',
+      cookie: session.cookie,
+      csrfToken: session.body.csrfToken,
+      body: { brandType: 'logo' },
+    })
+    assert.equal(brandUpload.status, 403)
+    assert.equal((await brandUpload.json()).error.code, 'ADMIN_FORBIDDEN')
+
+    const stampUpload = await send(baseUrl, '/api/admin/company/brand-image/upload-authorization', {
+      method: 'POST',
+      cookie: session.cookie,
+      csrfToken: session.body.csrfToken,
+      body: { brandType: 'stamp' },
+    })
+    assert.equal(stampUpload.status, 403)
+    assert.equal((await stampUpload.json()).error.code, 'ADMIN_FORBIDDEN')
+
+    const createStore = await send(baseUrl, '/api/platform/companies', {
+      method: 'POST',
+      cookie: session.cookie,
+      csrfToken: session.body.csrfToken,
+      body: {
+        companyName: 'North Atelier Ltd',
+        storeName: 'North Atelier',
+        subdomain: 'north-atelier',
+        ownerName: 'Amina Khan',
+        ownerEmail: 'owner@example.test',
+      },
+    })
+    assert.equal(createStore.status, 403)
+    assert.equal((await createStore.json()).error.code, 'ADMIN_FORBIDDEN')
   })
 })
 

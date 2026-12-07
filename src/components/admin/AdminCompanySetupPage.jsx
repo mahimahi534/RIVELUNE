@@ -10,6 +10,7 @@ const initialForm = {
   subdomain: '',
   logoUrl: null,
   faviconUrl: null,
+  stampUrl: null,
   tagline: '',
   primaryColor: '#292621',
   secondaryColor: '#d6d1c6',
@@ -24,6 +25,17 @@ const initialForm = {
   timezone: 'Asia/Karachi',
 }
 
+function isCompanySettings(company) {
+  return Boolean(
+    company &&
+    typeof company === 'object' &&
+    !Array.isArray(company) &&
+    typeof company.storeName === 'string' &&
+    typeof company.subdomain === 'string' &&
+    company.subdomain.trim(),
+  )
+}
+
 function AdminCompanySetupPage() {
   const { csrfToken, admin } = useAdminAuth()
   const [form, setForm] = useState(initialForm)
@@ -36,12 +48,17 @@ function AdminCompanySetupPage() {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(true)
+  const [loadAttempt, setLoadAttempt] = useState(0)
 
   useEffect(() => {
     const controller = new AbortController()
     const requests = [
       adminApi('/admin/company', { signal: controller.signal })
-      .then(({ company: settings }) => {
+      .then((payload) => {
+        const settings = payload?.company
+        if (!isCompanySettings(settings)) {
+          throw new Error('The administration service returned invalid store settings.')
+        }
         setCompany(settings)
         setForm(Object.fromEntries(
           Object.keys(initialForm).map((field) => [
@@ -55,7 +72,12 @@ function AdminCompanySetupPage() {
     if (admin.role === 'owner') {
       requests.push(
         adminApi('/admin/company/team', { signal: controller.signal })
-          .then(({ admins }) => setTeam(admins)),
+          .then(({ admins }) => {
+            if (!Array.isArray(admins) || admins.some((member) => !member || typeof member !== 'object')) {
+              throw new Error('The administration service returned an invalid store team.')
+            }
+            setTeam(admins)
+          }),
       )
     }
     Promise.all(requests)
@@ -66,7 +88,7 @@ function AdminCompanySetupPage() {
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [admin.role])
+  }, [admin.role, loadAttempt])
 
   function updateField(event) {
     const { name, value } = event.target
@@ -78,7 +100,7 @@ function AdminCompanySetupPage() {
     setError('')
     setNotice('')
     try {
-      const { company: saved } = await adminApi('/admin/company', {
+      const payload = await adminApi('/admin/company', {
         method: 'PATCH',
         csrfToken,
         body: {
@@ -91,6 +113,10 @@ function AdminCompanySetupPage() {
           city: form.city || null,
         },
       })
+      const saved = payload?.company
+      if (!isCompanySettings(saved)) {
+        throw new Error('The administration service returned invalid store settings.')
+      }
       setCompany(saved)
       setNotice('Store settings saved.')
     } catch (requestError) {
@@ -101,16 +127,24 @@ function AdminCompanySetupPage() {
   async function uploadBrand(event, brandType) {
     const file = event.target.files?.[0]
     if (!file) return
+    const fields = { logo: 'logoUrl', favicon: 'faviconUrl', stamp: 'stampUrl' }
+    const labels = { logo: 'Logo', favicon: 'Favicon', stamp: 'Store stamp' }
+    const field = fields[brandType]
     setError('')
     try {
-      const { company: saved } = await uploadAdminImageDirect('/admin/company/brand-image', {
+      if (!field) throw new Error('This store image type is not supported.')
+      const payload = await uploadAdminImageDirect('/admin/company/brand-image', {
         file,
         brandType,
         csrfToken,
       })
+      const saved = payload?.company
+      if (!isCompanySettings(saved)) {
+        throw new Error('The administration service returned invalid store settings.')
+      }
       setCompany(saved)
-      setForm((current) => ({ ...current, [brandType === 'logo' ? 'logoUrl' : 'faviconUrl']: saved[brandType === 'logo' ? 'logoUrl' : 'faviconUrl'] }))
-      setNotice(`${brandType === 'logo' ? 'Logo' : 'Favicon'} uploaded.`)
+      setForm((current) => ({ ...current, [field]: saved[field] }))
+      setNotice(`${labels[brandType]} uploaded.`)
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -153,10 +187,14 @@ function AdminCompanySetupPage() {
   async function completeSetup() {
     setError('')
     try {
-      const { company: saved } = await adminApi('/admin/company/setup-complete', {
+      const payload = await adminApi('/admin/company/setup-complete', {
         method: 'POST',
         csrfToken,
       })
+      const saved = payload?.company
+      if (!isCompanySettings(saved)) {
+        throw new Error('The administration service returned invalid store settings.')
+      }
       setCompany(saved)
       setNotice('Company setup marked complete.')
     } catch (requestError) {
@@ -192,26 +230,53 @@ function AdminCompanySetupPage() {
         csrfToken,
         body: updates,
       })
-      const { admins } = await adminApi('/admin/company/team')
+      const payload = await adminApi('/admin/company/team')
+      const admins = payload?.admins
+      if (!Array.isArray(admins) || admins.some((teamMember) => !teamMember || typeof teamMember !== 'object')) {
+        throw new Error('The administration service returned an invalid store team.')
+      }
       setTeam(admins)
     } catch (requestError) {
       setError(requestError.message)
     }
   }
 
-  const storefrontRoot = import.meta.env?.VITE_STOREFRONT_ROOT_DOMAIN
-  const storefrontUrl = company?.customDomainVerified
-    ? `https://${company.customDomain}`
-    : storefrontRoot
-      ? `https://${company.subdomain}.${storefrontRoot}`
-      : `https://${company?.subdomain}.<your-store-domain>`
-
   if (loading) {
     return <div className="admin-loading" role="status">Loading company settings…</div>
   }
   if (error && !company) {
-    return <AdminMessage title="Company settings could not be loaded." description={error} />
+    return (
+      <AdminMessage
+        title="Company settings could not be loaded."
+        description={error}
+        onRetry={() => {
+          setError('')
+          setLoading(true)
+          setLoadAttempt((attempt) => attempt + 1)
+        }}
+      />
+    )
   }
+  if (!company) {
+    return (
+      <AdminMessage
+        title="Store settings are unavailable."
+        description="No store is selected for this account."
+        onRetry={() => {
+          setError('')
+          setLoading(true)
+          setLoadAttempt((attempt) => attempt + 1)
+        }}
+      />
+    )
+  }
+
+  const storefrontRoot = import.meta.env?.VITE_STOREFRONT_ROOT_DOMAIN
+  const storefrontUrl = company.customDomainVerified && company.customDomain
+    ? `https://${company.customDomain}`
+    : storefrontRoot
+      ? `https://${company.subdomain}.${storefrontRoot}`
+      : `https://${company.subdomain}.<your-store-domain>`
 
   return (
     <section className="admin-page">
@@ -251,6 +316,8 @@ function AdminCompanySetupPage() {
           {form.logoUrl && <img src={form.logoUrl} alt={`${form.storeName} logo preview`} />}
           <label>Favicon<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadBrand(event, 'favicon')} /></label>
           {form.faviconUrl && <img src={form.faviconUrl} alt="Favicon preview" />}
+          <label>Store stamp<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => uploadBrand(event, 'stamp')} /></label>
+          {form.stampUrl && <img src={form.stampUrl} alt="Store stamp preview" />}
         </div>
         <div className="admin-form-actions">
           <button className="admin-button admin-button--primary" type="submit">Save store settings</button>

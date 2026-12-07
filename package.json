@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node --test test/adminApi.test.js test/catalogApi.test.js test/productVariants.test.js test/shoppingStorage.test.js test/brandColors.test.js test/newsletterApi.test.js test/checkoutApi.test.js test/productDetailPage.test.js",
+    "test": "node --test test/adminApi.test.js test/adminStoreFlows.test.js test/catalogApi.test.js test/productVariants.test.js test/shoppingStorage.test.js test/brandColors.test.js test/newsletterApi.test.js test/checkoutApi.test.js test/productDetailPage.test.js",
     "preview": "vite preview",
     "server:dev": "npm --prefix server run dev",
     "server:start": "npm --prefix server start",

@@ -3,14 +3,18 @@ import { ApiError } from '../utils/ApiError.js'
 
 export function createCompanyController(pool, imageStorage) {
   const service = createCompanyService(pool)
+  const brandFields = {
+    logo: 'logoUrl',
+    favicon: 'faviconUrl',
+    stamp: 'stampUrl',
+  }
 
   async function saveBrandImage(request, response, metadata) {
     const { body } = response.locals.validatedRequest
     try {
-      const field = body.brandType === 'logo' ? 'logoUrl' : 'faviconUrl'
       const company = await service.updateCompany(
         request.companyId,
-        { [field]: metadata.url },
+        { [brandFields[body.brandType]]: metadata.url },
         request.admin,
       )
       response.json({ company, image: { url: metadata.url } })

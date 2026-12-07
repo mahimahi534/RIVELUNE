@@ -9,6 +9,7 @@ const editableFields = {
   subdomain: 'subdomain',
   logoUrl: 'logo_url',
   faviconUrl: 'favicon_url',
+  stampUrl: 'stamp_url',
   tagline: 'tagline',
   primaryColor: 'primary_color',
   secondaryColor: 'secondary_color',
@@ -62,6 +63,7 @@ function mapCompany(row) {
     customDomainVerified: row.custom_domain_verified_at != null,
     logoUrl: row.logo_url,
     faviconUrl: row.favicon_url,
+    stampUrl: row.stamp_url,
     tagline: row.tagline,
     primaryColor: row.primary_color,
     secondaryColor: row.secondary_color,
@@ -92,7 +94,7 @@ function mapCompany(row) {
 }
 
 const companySelect = `SELECT id, company_name, store_name, subdomain, custom_domain,
-  custom_domain_verified_at, logo_url, favicon_url, tagline, primary_color,
+  custom_domain_verified_at, logo_url, favicon_url, stamp_url, tagline, primary_color,
   secondary_color, theme, description, contact_email, contact_phone, address,
   city, country, currency, timezone, setup_completed_at, is_active
   FROM companies`
@@ -137,6 +139,7 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
         subdomain: company.subdomain,
         logoUrl: company.logoUrl,
         faviconUrl: company.faviconUrl,
+        stampUrl: company.stampUrl,
         tagline: company.tagline,
         primaryColor: company.primaryColor,
         secondaryColor: company.secondaryColor,
@@ -165,7 +168,7 @@ export function createCompanyService(pool, { resolveTxtImpl = resolveTxt } = {})
       const [rows] = await database.query(
         `SELECT companies.id, companies.company_name, companies.store_name, companies.subdomain,
           companies.custom_domain, companies.custom_domain_verified_at, companies.logo_url,
-          companies.favicon_url, companies.tagline, companies.primary_color, companies.secondary_color,
+          companies.favicon_url, companies.stamp_url, companies.tagline, companies.primary_color, companies.secondary_color,
           companies.theme, companies.description, companies.contact_email, companies.contact_phone,
           companies.address, companies.city, companies.country, companies.currency, companies.timezone,
           companies.setup_completed_at, companies.is_active,

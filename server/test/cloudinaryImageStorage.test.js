@@ -106,18 +106,33 @@ test('creates tenant-bound public image authorization and verifies uploaded byte
   assert.equal(calls.downloads[0], resource.secure_url)
 })
 
-test('keeps company brand uploads in their own public image folder and context', async () => {
+test('keeps logo, favicon, and stamp uploads tenant-bound and independently replaceable', async () => {
   let resource
   const { storage } = createStorage({
     resource: () => resource,
   })
-  const upload = storage.createBrandUploadAuthorization('7', 'favicon')
-  assert.equal(upload.folder, 'rivelune/companies/7')
-  assert.equal(upload.context.split('|')[1], 'target=brand:favicon')
+  const uploads = []
+  for (const brandType of ['logo', 'favicon', 'stamp']) {
+    const upload = storage.createBrandUploadAuthorization('7', brandType)
+    assert.equal(upload.folder, 'rivelune/companies/7')
+    assert.equal(upload.context.split('|')[0], 'company_id=7')
+    assert.equal(upload.context.split('|')[1], `target=brand:${brandType}`)
+    resource = directResource(upload)
+    const metadata = await storage.saveUploadedBrandImage(upload, '7', brandType)
+    assert.equal(metadata.storagePublicId, upload.publicId)
+    uploads.push(upload)
+  }
 
-  resource = directResource(upload)
-  const metadata = await storage.saveUploadedBrandImage(upload, '7', 'favicon')
-  assert.equal(metadata.storagePublicId, upload.publicId)
+  const replacement = storage.createBrandUploadAuthorization('7', 'stamp')
+  assert.notEqual(replacement.publicId, uploads[2].publicId)
+  resource = directResource(replacement)
+  const replacedStamp = await storage.saveUploadedBrandImage(replacement, '7', 'stamp')
+  assert.equal(replacedStamp.storagePublicId, replacement.publicId)
+
+  await assert.rejects(
+    storage.saveUploadedBrandImage(replacement, '8', 'stamp'),
+    { code: 'INVALID_IMAGE_FILE' },
+  )
 })
 
 test('rejects invalid signatures and cross-tenant upload authorizations', async () => {
